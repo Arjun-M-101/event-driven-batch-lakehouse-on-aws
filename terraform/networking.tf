@@ -1,7 +1,6 @@
-# Private networking for Redshift Serverless, the Glue load job and the dbt build.
+# Private networking for Redshift Serverless, the dbt build and QuickSight.
 # There is no internet gateway and no NAT gateway: S3 is reached through a free
-# gateway endpoint, and Secrets Manager, Logs, STS and Glue through interface
-# endpoints. Nothing in this VPC can be reached from the internet.
+# gateway endpoint, and Secrets Manager and Logs through interface endpoints. Nothing in this VPC can be reached from the internet.
 
 data "aws_availability_zones" "available" {
   state = "available"
@@ -67,17 +66,17 @@ resource "aws_vpc_endpoint" "s3" {
   route_table_ids   = [aws_route_table.lakehouse.id]
 }
 
-resource "aws_security_group" "glue_endpoints" {
+resource "aws_security_group" "endpoints" {
   name_prefix = "${var.project_name}-endpoints-"
   description = "Interface endpoints for the lakehouse VPC"
   vpc_id      = aws_vpc.lakehouse.id
 
   ingress {
-    description     = "HTTPS from Glue/analytics components"
+    description     = "HTTPS from the dbt build and QuickSight"
     from_port       = 443
     to_port         = 443
     protocol        = "tcp"
-    security_groups = [aws_security_group.glue_components.id]
+    security_groups = [aws_security_group.warehouse_clients.id]
   }
 
   egress {
@@ -90,13 +89,13 @@ resource "aws_security_group" "glue_endpoints" {
   lifecycle { create_before_destroy = true }
 }
 
-resource "aws_security_group" "glue_components" {
-  name_prefix = "${var.project_name}-glue-"
-  description = "Glue load job, dbt build and QuickSight"
+resource "aws_security_group" "warehouse_clients" {
+  name_prefix = "${var.project_name}-clients-"
+  description = "dbt build and QuickSight"
   vpc_id      = aws_vpc.lakehouse.id
 
   ingress {
-    description = "Glue workers communicate with each other"
+    description = "Members of this group can talk to each other"
     from_port   = 0
     to_port     = 65535
     protocol    = "tcp"
@@ -115,15 +114,15 @@ resource "aws_security_group" "glue_components" {
 
 resource "aws_security_group" "redshift_access" {
   name_prefix = "${var.project_name}-redshift-"
-  description = "Redshift Serverless access from Glue and approved VPC clients"
+  description = "Redshift Serverless access from the dbt build and QuickSight"
   vpc_id      = aws_vpc.lakehouse.id
 
   ingress {
-    description     = "Glue load job, dbt build and QuickSight"
+    description     = "dbt build and QuickSight"
     from_port       = 5439
     to_port         = 5439
     protocol        = "tcp"
-    security_groups = [aws_security_group.glue_components.id]
+    security_groups = [aws_security_group.warehouse_clients.id]
   }
 
   egress {
@@ -141,7 +140,7 @@ resource "aws_vpc_endpoint" "secretsmanager" {
   service_name        = "com.amazonaws.${var.aws_region}.secretsmanager"
   vpc_endpoint_type   = "Interface"
   subnet_ids          = [aws_subnet.lakehouse_a.id, aws_subnet.lakehouse_b.id, aws_subnet.lakehouse_c.id]
-  security_group_ids  = [aws_security_group.glue_endpoints.id]
+  security_group_ids  = [aws_security_group.endpoints.id]
   private_dns_enabled = true
 }
 
@@ -150,24 +149,6 @@ resource "aws_vpc_endpoint" "logs" {
   service_name        = "com.amazonaws.${var.aws_region}.logs"
   vpc_endpoint_type   = "Interface"
   subnet_ids          = [aws_subnet.lakehouse_a.id, aws_subnet.lakehouse_b.id, aws_subnet.lakehouse_c.id]
-  security_group_ids  = [aws_security_group.glue_endpoints.id]
-  private_dns_enabled = true
-}
-
-resource "aws_vpc_endpoint" "sts" {
-  vpc_id              = aws_vpc.lakehouse.id
-  service_name        = "com.amazonaws.${var.aws_region}.sts"
-  vpc_endpoint_type   = "Interface"
-  subnet_ids          = [aws_subnet.lakehouse_a.id, aws_subnet.lakehouse_b.id, aws_subnet.lakehouse_c.id]
-  security_group_ids  = [aws_security_group.glue_endpoints.id]
-  private_dns_enabled = true
-}
-
-resource "aws_vpc_endpoint" "glue" {
-  vpc_id              = aws_vpc.lakehouse.id
-  service_name        = "com.amazonaws.${var.aws_region}.glue"
-  vpc_endpoint_type   = "Interface"
-  subnet_ids          = [aws_subnet.lakehouse_a.id, aws_subnet.lakehouse_b.id, aws_subnet.lakehouse_c.id]
-  security_group_ids  = [aws_security_group.glue_endpoints.id]
+  security_group_ids  = [aws_security_group.endpoints.id]
   private_dns_enabled = true
 }

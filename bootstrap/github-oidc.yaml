@@ -106,6 +106,15 @@ Resources:
               - Effect: Allow
                 Action: secretsmanager:GetSecretValue
                 Resource: !Sub "arn:aws:secretsmanager:*:${AWS::AccountId}:secret:youtube-lakehouse-*"
+              # Reads that ReadOnlyAccess leaves out. Terraform needs them to
+              # refresh a stack that already exists.
+              - Effect: Allow
+                Action:
+                  - glue:GetConnection
+                  - quicksight:Describe*
+                  - quicksight:List*
+                  - redshift-data:DescribeStatement
+                Resource: "*"
 
   # Changes infrastructure. Only a job in the GitHub environment "aws" can use
   # it, and that environment waits for your approval.

@@ -60,6 +60,14 @@ resource "aws_s3_bucket_lifecycle_configuration" "lakehouse" {
   }
 
   rule {
+    id     = "expire-spark-logs"
+    status = "Enabled"
+    filter { prefix = "spark-logs/" }
+    expiration { days = 7 }
+    noncurrent_version_expiration { noncurrent_days = 7 }
+  }
+
+  rule {
     id     = "expire-athena-results"
     status = "Enabled"
     filter { prefix = "athena-results/" }

@@ -59,7 +59,7 @@ resource "aws_quicksight_vpc_connection" "lakehouse" {
   name               = "${var.project_name}-vpc-connection"
   aws_account_id     = data.aws_caller_identity.current.account_id
   role_arn           = aws_iam_role.quicksight_vpc_role[0].arn
-  security_group_ids = [aws_security_group.glue_components.id]
+  security_group_ids = [aws_security_group.warehouse_clients.id]
   subnet_ids         = [aws_subnet.lakehouse_a.id, aws_subnet.lakehouse_b.id, aws_subnet.lakehouse_c.id]
 
   depends_on = [aws_iam_role_policy.quicksight_vpc_policy]

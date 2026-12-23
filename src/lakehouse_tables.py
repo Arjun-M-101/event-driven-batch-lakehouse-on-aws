@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+from pyspark.sql.functions import broadcast, expr
+
 DATABASE = "glue_catalog.youtube_lakehouse"
 SILVER_TABLE = f"{DATABASE}.silver_videos"
 GOLD_TABLE = f"{DATABASE}.gold_category_daily_summary"
@@ -32,9 +34,8 @@ DIM_VIDEO_COLUMNS = {
 
 
 def create_table_sql(table: str, columns: dict[str, str], partitions: tuple[str, ...], location: str) -> str:
-    # Fanout off: Spark sorts by partition and keeps one Parquet file open per task.
-    # With it on, about 400 region/date partitions are open at once and the job
-    # runs out of memory on a small worker.
+    # Fanout off: Spark sorts by partition and keeps one Parquet file open per
+    # task, so a file with many months cannot run a small worker out of memory.
     body = ", ".join(f"{name} {kind}" for name, kind in columns.items())
     return (f"CREATE TABLE IF NOT EXISTS {table} ({body}) USING iceberg "
             f"PARTITIONED BY ({', '.join(partitions)}) LOCATION '{location.rstrip('/')}' "
@@ -44,6 +45,40 @@ def create_table_sql(table: str, columns: dict[str, str], partitions: tuple[str,
 def conform(frame, columns: dict[str, str]):
     """Same columns, order and types as the table, whatever Spark inferred."""
     return frame.selectExpr(*[f"CAST({name} AS {kind}) AS {name}" for name, kind in columns.items()])
+
+
+def write_silver(spark, rows, location: str) -> None:
+    """Replace the region/day combinations of this load, in one atomic commit.
+
+    One partition per region and month. With one per day, 410 days became 410
+    files of about 20 KB, and opening them cost more than reading them. Iceberg
+    replaces whole partitions, so days of the same month that are not in this
+    load are read back and written again with it."""
+    spark.sql(create_table_sql(SILVER_TABLE, SILVER_COLUMNS, ("region", "months(trending_date)"), location))
+    rows = conform(rows, SILVER_COLUMNS).persist()
+    loaded = rows.select("region", "trending_date").distinct().persist()
+    months = loaded.selectExpr("region", "date_trunc('MONTH', trending_date) AS month").distinct()
+    kept = (spark.table(SILVER_TABLE)
+            .join(broadcast(loaded), ["region", "trending_date"], "left_anti")
+            .withColumn("month", expr("date_trunc('MONTH', trending_date)"))
+            .join(broadcast(months), ["region", "month"], "left_semi"))
+    conform(rows.unionByName(kept.drop("month")), SILVER_COLUMNS).writeTo(SILVER_TABLE).overwritePartitions()
+    loaded.unpersist()
+    rows.unpersist()
+
+
+def write_gold(spark, rows, location: str, incremental: bool) -> None:
+    """Gold is one small row per category, day and region, so one partition per region is enough."""
+    spark.sql(create_table_sql(GOLD_TABLE, GOLD_COLUMNS, ("region",), location))
+    if not incremental:
+        rows.writeTo(GOLD_TABLE).overwrite(expr("true"))
+        return
+    rows.createOrReplaceTempView("gold_updates")
+    spark.sql(f"""
+        MERGE INTO {GOLD_TABLE} AS t USING gold_updates AS s
+        ON t.category_id = s.category_id AND t.trending_date = s.trending_date AND t.region = s.region
+        WHEN MATCHED THEN UPDATE SET *
+        WHEN NOT MATCHED THEN INSERT *""")
 
 
 # A new version starts on the first day a title, channel or category differs

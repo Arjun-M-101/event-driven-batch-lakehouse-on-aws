@@ -18,14 +18,14 @@ resource "aws_iam_role" "glue_job_role" {
 
 resource "aws_secretsmanager_secret" "youtube_api_key" {
   name        = "${var.project_name}-youtube-data-api-key"
-  description = "YouTube Data API v3 key used by the Bronze-to-Silver Glue job"
+  description = "YouTube Data API v3 key used by the Glue job"
 
   recovery_window_in_days = 0 # deleted at once, so the next deployment can reuse the name
 }
 
 resource "aws_secretsmanager_secret" "redshift_credentials" {
   name        = "${var.project_name}-redshift-credentials"
-  description = "Redshift admin credentials used only inside the VPC: Glue load job, dbt build and QuickSight"
+  description = "Redshift admin credentials used by the load step, the dbt build and QuickSight"
 
   recovery_window_in_days = 0
 }
@@ -65,8 +65,6 @@ data "aws_iam_policy_document" "glue_job_policy" {
       "glue:CreateTable",
       "glue:UpdateTable",
       "glue:UpdatePartition",
-      "glue:GetConnection",
-      "glue:GetConnections",
     ]
     resources = ["*"]
   }
@@ -88,27 +86,6 @@ data "aws_iam_policy_document" "glue_job_policy" {
     resources = [aws_secretsmanager_secret.youtube_api_key.arn]
   }
 
-  statement {
-    sid       = "ReadRedshiftCredentials"
-    actions   = ["secretsmanager:GetSecretValue"]
-    resources = [aws_secretsmanager_secret.redshift_credentials.arn]
-  }
-
-  statement {
-    sid = "GlueVpcEni"
-    actions = [
-      "ec2:CreateNetworkInterface",
-      "ec2:DeleteNetworkInterface",
-      "ec2:DescribeNetworkInterfaces",
-      "ec2:DescribeSubnets",
-      "ec2:DescribeSecurityGroups",
-      "ec2:DescribeVpcEndpoints",
-      "ec2:DescribeRouteTables",
-      "ec2:DescribeVpcs",
-      "ec2:CreateTags",
-    ]
-    resources = ["*"]
-  }
   statement {
     sid       = "GlueJobMetrics"
     actions   = ["cloudwatch:PutMetricData"]
@@ -189,6 +166,25 @@ data "aws_iam_policy_document" "sfn_execution_policy" {
   }
 
   statement {
+    sid       = "LoadRedshift"
+    actions   = ["redshift-data:BatchExecuteStatement"]
+    resources = [aws_redshiftserverless_workgroup.lakehouse.arn]
+  }
+
+  # AWS offers no resource-level limit here; a caller only sees its own statements.
+  statement {
+    sid       = "WatchLoad"
+    actions   = ["redshift-data:DescribeStatement"]
+    resources = ["*"]
+  }
+
+  statement {
+    sid       = "ReadRedshiftCredentials"
+    actions   = ["secretsmanager:GetSecretValue"]
+    resources = [aws_secretsmanager_secret.redshift_credentials.arn]
+  }
+
+  statement {
     sid       = "RunDbt"
     actions   = ["codebuild:StartBuild", "codebuild:StopBuild", "codebuild:BatchGetBuilds"]
     resources = [aws_codebuild_project.dbt.arn]
@@ -263,7 +259,7 @@ resource "aws_iam_role_policy" "scheduler_policy" {
   policy = data.aws_iam_policy_document.scheduler_policy.json
 }
 
-# Redshift assumes this role only to read/write the project's staging prefix.
+# Redshift assumes this role to COPY the Gold file. It can read that prefix and nothing else.
 data "aws_iam_policy_document" "redshift_assume_role" {
   statement {
     actions = ["sts:AssumeRole"]
@@ -291,7 +287,7 @@ data "aws_iam_policy_document" "redshift_s3_policy" {
   }
 
   statement {
-    actions   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
+    actions   = ["s3:GetObject"]
     resources = ["${aws_s3_bucket.lakehouse.arn}/redshift-tmp/*"]
   }
 }

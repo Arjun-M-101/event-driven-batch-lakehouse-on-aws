@@ -37,8 +37,7 @@ resource "aws_redshiftserverless_workgroup" "lakehouse" {
 }
 
 # Creates the schemas/table shape before the first pipeline run. This makes
-# the QuickSight dataset deterministic and also gives the Glue JDBC load a
-# stable target. The Silver->Gold job then atomically refreshes the table.
+# the QuickSight dataset deterministic and gives the load step its two tables.
 resource "aws_redshiftdata_statement" "bootstrap_gold_schema" {
   workgroup_name = aws_redshiftserverless_workgroup.lakehouse.workgroup_name
   database       = aws_redshiftserverless_namespace.lakehouse.db_name
@@ -74,6 +73,17 @@ resource "aws_redshiftdata_statement" "bootstrap_gold_table" {
   SQL
 
   depends_on = [aws_redshiftdata_statement.bootstrap_gold_schema]
+}
+
+# The load copies into this table first. It has the same columns as the live one.
+resource "aws_redshiftdata_statement" "bootstrap_gold_stage_table" {
+  workgroup_name = aws_redshiftserverless_workgroup.lakehouse.workgroup_name
+  database       = aws_redshiftserverless_namespace.lakehouse.db_name
+  secret_arn     = aws_secretsmanager_secret.redshift_credentials.arn
+  statement_name = "${var.project_name}-bootstrap-gold-stage"
+  sql            = "CREATE TABLE IF NOT EXISTS gold.category_daily_summary_stage (LIKE gold.category_daily_summary);"
+
+  depends_on = [aws_redshiftdata_statement.bootstrap_gold_table]
 }
 
 # Hard stop on spend: Redshift stops accepting queries for the rest of the day

@@ -1,5 +1,6 @@
 resource "aws_athena_workgroup" "detail_queries" {
-  name = "${var.project_name}-detail"
+  name          = "${var.project_name}-detail"
+  force_destroy = true # a used workgroup keeps its query history, and without this destroy stops here
 
   configuration {
     enforce_workgroup_configuration    = true

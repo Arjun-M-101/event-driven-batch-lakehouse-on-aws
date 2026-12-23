@@ -1,4 +1,4 @@
-"""Run the two real Glue scripts on local Spark with small files.
+"""Run the real Glue code and the real load SQL with small files.
 
 Iceberg is real (the same 1.10 release Glue 5.1 uses, in a local catalog), so
 the partition overwrites and the SCD Type 2 MERGE really run. Only AWS is
@@ -9,6 +9,7 @@ import csv
 import io
 import json
 import os
+import re
 import runpy
 import sys
 import tempfile
@@ -23,7 +24,8 @@ duckdb = pytest.importorskip("duckdb")
 from pyspark.sql import SparkSession  # noqa: E402
 
 SRC = Path(__file__).resolve().parents[1] / "src"
-sys.path.insert(0, str(SRC))
+ROOT = SRC.parent
+sys.path[:0] = [str(SRC), str(SRC / "glue_jobs")]
 ICEBERG_PACKAGE = "org.apache.iceberg:iceberg-spark-runtime-3.5_2.12:1.10.0"
 ICEBERG_JAR = os.environ.get("ICEBERG_JAR")  # optional: a local jar when Maven is not reachable
 ICEBERG = os.environ.get("ICEBERG_CLASS_PREFIX", "") + "org.apache.iceberg"
@@ -34,7 +36,7 @@ COLUMNS = ["video_id", "trending_date", "title", "channel_title", "category_id",
 
 @pytest.fixture(scope="session")
 def spark():
-    os.environ["PYTHONPATH"] = os.pathsep.join([str(SRC), os.environ.get("PYTHONPATH", "")])
+    os.environ["PYTHONPATH"] = os.pathsep.join([str(SRC), str(SRC / "glue_jobs"), os.environ.get("PYTHONPATH", "")])
     os.environ["PYSPARK_PYTHON"] = sys.executable
     session = (SparkSession.builder.master("local[2]").appName("glue-jobs")
                .config("spark.sql.shuffle.partitions", "2").config("spark.ui.enabled", "false")
@@ -74,8 +76,9 @@ class Lake:
         self.db.execute("""CREATE SCHEMA gold; CREATE TABLE gold.category_daily_summary (
             category_id INTEGER, category_name VARCHAR, trending_date DATE, region VARCHAR,
             video_count BIGINT, total_views BIGINT, total_likes BIGINT, total_dislikes BIGINT,
-            total_comments BIGINT, avg_views_per_video DOUBLE, avg_engagement_ratio DOUBLE)""")
-        self.fail_on = None  # SQL text at which the pretend Redshift breaks
+            total_comments BIGINT, avg_views_per_video DOUBLE, avg_engagement_ratio DOUBLE);
+            CREATE TABLE gold.category_daily_summary_stage AS FROM gold.category_daily_summary LIMIT 0""")
+        self.fail_on = None  # start of the statement at which the pretend Redshift breaks
         spark.sql("CREATE NAMESPACE IF NOT EXISTS glue_catalog.youtube_lakehouse")
         for table in ("silver_videos", "gold_category_daily_summary", "gold_dim_video"):
             spark.sql(f"DROP TABLE IF EXISTS glue_catalog.youtube_lakehouse.{table}")
@@ -92,63 +95,62 @@ class Lake:
             writer.writerows(rows)
         return f"bronze/youtube/{name}"
 
-    def _sql(self, text):
-        for statement in filter(None, (part.strip() for part in text.split(";"))):
-            if self.fail_on and self.fail_on in statement:
-                raise RuntimeError("connection lost")
-            self.db.execute(statement)
+    def _args(self, key="", run_id="run", incremental=False):
+        return {
+            "JOB_NAME": "etl", "RUN_ID": run_id, "BRONZE_PATH": f"{self.root}/", "BRONZE_FILE": key,
+            "SILVER_PATH": f"{self.root}/silver/", "QUARANTINE_PATH": f"{self.root}/quarantine/",
+            "DQ_REPORT_PATH": f"{self.root}/dq/", "DQ_REPORT_KEY": f"dq/{run_id}.json",
+            "CATEGORY_REF_PATH": f"{self.root}/reference/categories/", "YOUTUBE_API_KEY_SECRET_NAME": "none",
+            "MIN_DQ_PASS_RATE": "0.95", "GOLD_PATH": f"{self.root}/gold/", "DIM_VIDEO_PATH": f"{self.root}/dim_video/",
+            "GOLD_EXPORT_PATH": f"{self.root}/redshift-tmp/gold/",
+            "WATERMARK_PATH": f"{self.root}/control/gold_watermark.json", "INCREMENTAL_MODE": str(incremental).lower()}
 
-    def _run(self, script, args):
-        lake, spark = self, self.spark
+    def _with_fake_s3(self, work):
+        with self.monkeypatch.context() as patch:
+            import boto3
+            patch.setattr(boto3, "client", lambda *a, **k: FakeS3())
+            return work()
 
-        class GlueContext:
-            def __init__(self, _):
-                self.spark_session = spark
-                self.write_dynamic_frame = self
+    def bronze_to_silver(self, key, run_id="run"):
+        import bronze_to_silver
+        report = self._with_fake_s3(lambda: bronze_to_silver.run(self.spark, self._args(key, run_id)))
+        assert json.loads((self.root / f"dq/{run_id}.json").read_text()) == json.loads(json.dumps(report))
+        return report
 
-            def from_jdbc_conf(self, frame, catalog_connection, connection_options, redshift_tmp_dir):
-                lake._sql(connection_options["preactions"])
-                marks = ", ".join("?" * len(frame.columns))
-                lake.db.executemany(f"INSERT INTO {connection_options['dbtable']} VALUES ({marks})",
-                                    [list(row) for row in frame.collect()])
-                try:
-                    lake._sql(connection_options["postactions"])
-                except RuntimeError:
-                    try:
-                        lake.db.execute("ROLLBACK")
-                    except duckdb.Error:
-                        pass
-                    raise
+    def silver_to_gold(self, incremental=False):
+        import silver_to_gold
+        self._with_fake_s3(lambda: silver_to_gold.run(self.spark, self._args(incremental=incremental)))
+        self.load_redshift()
 
-        modules = {name: types.ModuleType(name) for name in
-                   ("awsglue", "awsglue.context", "awsglue.job", "awsglue.utils", "awsglue.dynamicframe")}
-        modules["awsglue.context"].GlueContext = GlueContext
+    def whole_job(self, key, run_id="run"):
+        """The script Glue starts, with only the awsglue modules replaced."""
+        args = self._args(key, run_id)
+        modules = {name: types.ModuleType(name) for name in ("awsglue", "awsglue.context", "awsglue.job", "awsglue.utils")}
+        modules["awsglue.context"].GlueContext = lambda _: types.SimpleNamespace(spark_session=self.spark)
         modules["awsglue.job"].Job = lambda _: types.SimpleNamespace(init=lambda *a: None, commit=lambda: None)
         modules["awsglue.utils"].getResolvedOptions = lambda argv, names: {name: args[name] for name in names}
-        modules["awsglue.dynamicframe"].DynamicFrame = types.SimpleNamespace(fromDF=lambda df, *_: df)
         with self.monkeypatch.context() as patch:
             for name, module in modules.items():
                 patch.setitem(sys.modules, name, module)
-            import boto3
-            patch.setattr(boto3, "client", lambda *a, **k: FakeS3())
-            runpy.run_path(str(SRC / "glue_jobs" / script), run_name="__main__")
+            self._with_fake_s3(lambda: runpy.run_path(str(SRC / "glue_jobs/lakehouse_etl.py"), run_name="__main__"))
 
-    def bronze_to_silver(self, key, run_id="run"):
-        report = self.root / f"dq/{run_id}.json"
-        self._run("bronze_to_silver.py", {
-            "JOB_NAME": "b2s", "BRONZE_PATH": f"{self.root}/", "SILVER_PATH": f"{self.root}/silver/",
-            "QUARANTINE_PATH": f"{self.root}/quarantine/", "DQ_REPORT_PATH": f"{self.root}/dq/",
-            "CATEGORY_REF_PATH": f"{self.root}/reference/categories/", "YOUTUBE_API_KEY_SECRET_NAME": "none",
-            "MIN_DQ_PASS_RATE": "0.95", "BRONZE_FILE": key, "DQ_REPORT_KEY": str(report).lstrip("/"), "RUN_ID": run_id})
-        return json.loads(report.read_text())
-
-    def silver_to_gold(self, incremental=False):
-        self._run("silver_to_gold.py", {
-            "JOB_NAME": "s2g", "GOLD_PATH": f"{self.root}/gold/", "DIM_VIDEO_PATH": f"{self.root}/dim_video/",
-            "CATEGORY_REF_PATH": f"{self.root}/reference/categories/", "REDSHIFT_CONNECTION": "c",
-            "REDSHIFT_TABLE": "gold.category_daily_summary", "REDSHIFT_STAGE_TABLE": "gold.category_daily_summary_stage",
-            "REDSHIFT_TMP_DIR": "t", "RUN_ID": "run", "WATERMARK_PATH": f"{self.root}/control/gold_watermark.json",
-            "INCREMENTAL_MODE": str(incremental).lower()})
+    def load_redshift(self, run_id="run"):
+        """redshift/load_gold.sql in one transaction, as the Redshift Data API runs it."""
+        text = re.sub(r"(?m)^--.*$", "", (ROOT / "redshift/load_gold.sql").read_text())
+        self.db.execute("BEGIN")
+        try:
+            for statement in filter(None, (part.strip() for part in text.split(";"))):
+                if self.fail_on and statement.startswith(self.fail_on):
+                    raise RuntimeError("connection lost")
+                copy = re.fullmatch(r"COPY (\S+) FROM 's3://BUCKET/(\S+)' IAM_ROLE 'LOAD_ROLE' FORMAT AS PARQUET", statement)
+                if copy:
+                    files = f"{self.root}/{copy[2].replace('RUN_ID', run_id)}*.parquet"
+                    statement = f"INSERT INTO {copy[1]} SELECT * FROM read_parquet('{files}')"
+                self.db.execute(statement)
+            self.db.execute("COMMIT")
+        except Exception:
+            self.db.execute("ROLLBACK")
+            raise
 
     def live(self):
         return {(region, str(day)): (count, views) for region, day, count, views in self.db.execute(
@@ -222,14 +224,21 @@ def test_incremental_loads_second_region_with_the_same_dates(lake):
 
 def test_incremental_retry_does_not_duplicate_gold_rows(lake):
     lake.bronze_to_silver(lake.upload("USvideos.csv", [video("u1"), video("u2", day="17.15.11")]))
-    lake.fail_on = "MERGE"
+    lake.fail_on = "COPY"
     with pytest.raises(RuntimeError):
         lake.silver_to_gold(incremental=True)
-    assert not (lake.root / "control/gold_watermark.json").exists()
     lake.fail_on = None
-    lake.silver_to_gold(incremental=True)
+    lake.silver_to_gold(incremental=True)  # Gold is complete already; Redshift still gets all of it
     assert lake.gold_lake_rows() == [("US", "2017-11-14", 1), ("US", "2017-11-15", 1)]
     assert len(lake.live()) == 2
+
+
+def test_incremental_day_updates_gold_and_keeps_older_days(lake):
+    lake.bronze_to_silver(lake.upload("USvideos.csv", [video("u1")]))
+    lake.silver_to_gold(incremental=True)
+    lake.bronze_to_silver(lake.upload("USvideos_day2.csv", [video("u1", day="17.15.11"), video("u2", day="17.15.11")]))
+    lake.silver_to_gold(incremental=True)
+    assert lake.live() == {("US", "2017-11-14"): (1, 100), ("US", "2017-11-15"): (2, 200)}
 
 
 def test_failed_full_refresh_keeps_previous_live_rows(lake):
@@ -237,7 +246,7 @@ def test_failed_full_refresh_keeps_previous_live_rows(lake):
     lake.silver_to_gold()
     before = lake.live()
     lake.bronze_to_silver(lake.upload("INvideos.csv", [video("i1")]))
-    lake.fail_on = "INSERT INTO gold.category_daily_summary\n"
+    lake.fail_on = "INSERT INTO gold.category_daily_summary "  # the live table is already empty here
     with pytest.raises(RuntimeError):
         lake.silver_to_gold()
     assert lake.live() == before
@@ -254,6 +263,16 @@ def test_silver_reload_replaces_only_that_files_partitions_in_one_commit(lake):
     assert rows == {("US", "u1"): 500, ("IN", "i1"): 100}
     snapshots = lake.table("silver_videos.snapshots").count()
     assert snapshots == 3  # one commit per file, so a reader never sees a half-loaded region
+
+
+def test_silver_keeps_the_other_days_of_the_month_and_makes_few_files(lake):
+    days = [f"17.{day:02d}.11" for day in range(1, 29)] + ["17.05.12"]
+    lake.bronze_to_silver(lake.upload("USvideos.csv", [video(f"u{day}", day=day) for day in days]))
+    lake.bronze_to_silver(lake.upload("USvideos_fix.csv", [video("fixed", day="17.10.11", views=7)]))
+    rows = {str(row.trending_date): row.video_id for row in lake.table("silver_videos").collect()}
+    assert len(rows) == 29 and rows["2017-11-10"] == "fixed" and rows["2017-11-11"] == "u17.11.11"
+    assert rows["2017-12-05"] == "u17.05.12"
+    assert lake.table("silver_videos.files").count() == 2  # one per month, not one per day
 
 
 def test_scd2_title_change_closes_old_version_and_opens_new(lake):
@@ -326,3 +345,17 @@ def test_live_check_files_give_what_the_live_check_expects(lake):
     totals = lake.db.execute("SELECT region, COUNT(*), SUM(video_count) FROM gold.category_daily_summary "
                              "GROUP BY region ORDER BY region").fetchall()
     assert totals == [("JP", 4, 20), ("KR", 4, 20)]
+
+
+def test_the_glue_script_runs_both_halves_and_stops_at_the_gate(lake):
+    lake.whole_job(lake.upload("USvideos.csv", [video("u1"), video("u1", views=5), video("#NAME?")] + [
+        video(f"v{n}") for n in range(40)]), "good")
+    lake.load_redshift("good")
+    assert lake.live() == {("US", "2017-11-14"): (41, 4100)}
+    quarantined = {row.quarantine_reason: row["count"] for row in
+                   lake.spark.read.parquet(f"{lake.root}/quarantine").groupBy("quarantine_reason").count().collect()}
+    assert quarantined == {"DUPLICATE_ROW": 1, "INVALID_VIDEO_ID": 1}
+    lake.whole_job(lake.upload("INvideos.csv", [video(f"i{n}", views="broken") for n in range(5)]), "blocked")
+    assert json.loads((lake.root / "dq/blocked.json").read_text())["pass"] is False
+    assert not (lake.root / "redshift-tmp/gold/blocked").exists()  # nothing for Redshift to load
+    assert lake.table("silver_videos").where("region = 'IN'").count() == 0

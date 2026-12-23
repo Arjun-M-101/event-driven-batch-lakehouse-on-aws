@@ -16,7 +16,7 @@ youtube_lakehouse:
       port: 5439
       dbname: youtube_lakehouse
       schema: marts
-      threads: 2
+      threads: 8  # Redshift runs the small tests side by side
       # Redshift Serverless — no cluster identifier needed, connect via
       # the workgroup endpoint directly.
       sslmode: require
