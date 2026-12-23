@@ -46,7 +46,7 @@
 ## 📂 Project Structure
 
 ```
-event-driven-batch-lakehouse/
+event-driven-batch-lakehouse-on-aws/
 │
 ├── src/
 │   ├── glue_jobs/
@@ -110,7 +110,7 @@ event-driven-batch-lakehouse/
 <p align="justify">Do this once, before or after deploying - it's independent of AWS.</p>
 
 ```bash
-cd event-driven-batch-lakehouse
+cd event-driven-batch-lakehouse-on-aws
 git init
 git add .
 git status                     # confirm no .tfstate, .venv/, tfvars, or credentials are staged - see the security section below
@@ -118,10 +118,10 @@ git commit -m "Initial commit: YouTube Lakehouse AWS data engineering project"
 
 ```
 
-<p align="justify">Create a new <strong>empty</strong> repository at <a href="https://github.com/new">github.com/new</a> - name it <code>event-driven-batch-lakehouse</code>, leave "Add a README/.gitignore/license" <strong>unchecked</strong> since you already have all three locally. Then:</p>
+<p align="justify">Create a new <strong>empty</strong> repository at <a href="https://github.com/new">github.com/new</a> - name it <code>event-driven-batch-lakehouse-on-aws</code>, leave "Add a README/.gitignore/license" <strong>unchecked</strong> since you already have all three locally. Then:</p>
 
 ```bash
-git remote add origin https://github.com/<your-username>/event-driven-batch-lakehouse.git
+git remote add origin https://github.com/<your-username>/event-driven-batch-lakehouse-on-aws.git
 git branch -M main
 git push -u origin main
 
@@ -136,8 +136,8 @@ git push -u origin main
 ### 1. Clone and set up Python
 
 ```bash
-git clone https://github.com/<your-username>/event-driven-batch-lakehouse.git
-cd event-driven-batch-lakehouse
+git clone https://github.com/<your-username>/event-driven-batch-lakehouse-on-aws.git
+cd event-driven-batch-lakehouse-on-aws
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
