@@ -17,7 +17,7 @@ from lakehouse_tables import (
     refresh_video_history,
     write_gold,
 )
-from s3_files import category_name, read_categories, read_json, write_json
+from s3_files import category_name, read_categories, read_json, total_mb, write_json
 from transform_logic import advance_watermarks, parse_watermarks
 
 
@@ -67,9 +67,13 @@ def run(spark, args: dict) -> None:
     # Redshift always gets the whole Gold table. It is small, and a complete swap
     # is simpler and safer than a second MERGE in another system.
     full = spark.table(GOLD_TABLE) if incremental else gold
+    export = f"{args['GOLD_EXPORT_PATH'].rstrip('/')}/{args['RUN_ID']}/"
     conform(full, GOLD_COLUMNS).coalesce(1).write.mode("overwrite") \
         .option("mapreduce.fileoutputcommitter.marksuccessfuljobs", "false") \
-        .parquet(f"{args['GOLD_EXPORT_PATH'].rstrip('/')}/{args['RUN_ID']}/")
+        .parquet(export)
+    # Spark can report success although nothing arrived in S3. COPY reads the same prefix.
+    if not total_mb(f"{export}part-"):
+        raise RuntimeError(f"The Gold file for Redshift is missing in {export}")
 
     if incremental and rows:
         loaded = {row["region"]: str(row["last_date"]) for row in

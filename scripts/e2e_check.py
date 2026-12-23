@@ -90,6 +90,12 @@ class Live:
         key = f"dq-reports/bronze-to-silver/{run['name']}.json"
         return json.loads(self.s3.get_object(Bucket=self.bucket, Key=key)["Body"].read())
 
+    def new_quarantine_files(self, since: datetime) -> int:
+        pages = self.s3.get_paginator("list_objects_v2").paginate(
+            Bucket=self.bucket, Prefix="quarantine/youtube/quarantine_reason=")
+        return sum(item["LastModified"] >= since and item["Key"].endswith(".parquet")
+                   for page in pages for item in page.get("Contents", []))
+
     def lake(self, sql: str) -> list[list[str]]:
         query = self.athena.start_query_execution(
             QueryString=sql, WorkGroup=f"{PROJECT}-detail", QueryExecutionContext={"Database": DATABASE})["QueryExecutionId"]
@@ -168,6 +174,8 @@ def run_checks(live: Live) -> None:
     check("Bad file: the quality gate stopped it", report["pass"] is False, f"valid rows {report['validity_rate']:.0%}")
     rows = live.lake("SELECT COUNT(*) FROM silver_videos WHERE region = 'MX'")
     check("Bad file: nothing reached Silver", report["silver_written"] is False and rows == [["0"]], str(rows))
+    files = live.new_quarantine_files(bad["startDate"])
+    check("Bad file: its rejected rows are kept in quarantine", files > 0, f"{files} new file(s)")
 
     second = live.run_file("KRvideos_live_check.csv", make_csv("KR"))
     check("Second country: pipeline succeeded", second["status"] == "SUCCEEDED", f"{second['status']} in {run_seconds(second)} s")

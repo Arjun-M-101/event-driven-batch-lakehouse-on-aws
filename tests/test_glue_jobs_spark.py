@@ -21,6 +21,7 @@ import pytest
 pytest.importorskip("pyspark")
 duckdb = pytest.importorskip("duckdb")
 
+from pyspark import SparkConf
 from pyspark.sql import SparkSession  # noqa: E402
 
 SRC = Path(__file__).resolve().parents[1] / "src"
@@ -73,7 +74,8 @@ class FakeS3:
 
     def paginate(self, Bucket, Prefix):
         path = Path("/") / Prefix
-        files = [path] if path.is_file() else [item for item in path.rglob("*") if item.is_file()]
+        folder = path if path.is_dir() else path.parent
+        files = [item for item in folder.rglob("*") if item.is_file() and str(item).startswith(str(path))]
         return [{"Contents": [{"Size": item.stat().st_size} for item in files]}]
 
 
@@ -376,6 +378,25 @@ def test_only_a_small_run_stays_on_one_machine(tmp_path, spark, monkeypatch, lim
     lake = Lake(tmp_path, spark, monkeypatch)
     args = {**lake._args(lake.upload("USvideos.csv", [])), "ONE_MACHINE_LIMIT_MB": limit}
     assert lake._with_fake_s3(lambda: s3_files.fits_one_machine(args)) is expected
+
+
+def test_a_run_without_executors_does_not_use_the_glue_committer(lake):
+    """Glue's magicv2 committer leaves no file behind when Spark runs on the driver alone."""
+    seen = {}
+    real = SparkConf.set
+    lake.monkeypatch.setattr(SparkConf, "set", lambda self, key, value: (seen.update({key: value}), real(self, key, value))[1])
+    lake.whole_job(lake.upload("USvideos.csv", [video("u1")]))
+    assert seen["spark.master"] == "local[*]"
+    assert seen["spark.hadoop.fs.s3a.committer.name"] == "file"
+
+
+def test_a_missing_export_stops_the_job(lake):
+    """Spark said the write worked, but there is no file: fail here, not in Redshift."""
+    import silver_to_gold
+    lake.bronze_to_silver(lake.upload("USvideos.csv", [video("u1")]))
+    lake.monkeypatch.setattr(silver_to_gold, "total_mb", lambda uri: 0)
+    with pytest.raises(RuntimeError, match="Gold file for Redshift is missing"):
+        lake.silver_to_gold()
 
 
 def test_the_daily_run_reads_every_file(lake):
