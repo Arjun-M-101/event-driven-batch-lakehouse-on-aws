@@ -4,17 +4,19 @@
   "TimeoutSeconds": 7200,
   "States": {
     "LakehouseEtl": {
+      "Comment": "Start the job and count the attempt. The .sync version checks a long job less and less often and noticed the end up to a minute late, so the three states below ask every 5 seconds.",
       "Type": "Task",
-      "Resource": "arn:aws:states:::glue:startJobRun.sync",
-      "Parameters": {
+      "QueryLanguage": "JSONata",
+      "Resource": "arn:aws:states:::aws-sdk:glue:startJobRun",
+      "Arguments": {
         "JobName": "${etl_job_name}",
         "Arguments": {
-          "--BRONZE_FILE.$": "$.triggeredKey",
-          "--DQ_REPORT_KEY.$": "States.Format('dq-reports/bronze-to-silver/{}.json', $$.Execution.Name)",
-          "--RUN_ID.$": "$$.Execution.Name"
+          "--BRONZE_FILE": "{% $states.input.triggeredKey %}",
+          "--DQ_REPORT_KEY": "{% 'dq-reports/bronze-to-silver/' & $states.context.Execution.Name & '.json' %}",
+          "--RUN_ID": "{% $states.context.Execution.Name %}"
         }
       },
-      "ResultPath": "$.glueResult",
+      "Output": "{% $merge([$states.input, {'etl': {'Id': $states.result.JobRunId, 'Attempt': $exists($states.input.etl) ? $states.input.etl.Attempt + 1 : 1}}]) %}",
       "Retry": [
         {
           "ErrorEquals": [
@@ -26,7 +28,6 @@
         },
         {
           "ErrorEquals": [
-            "Glue.AWSGlueException",
             "States.TaskFailed"
           ],
           "IntervalSeconds": 30,
@@ -42,7 +43,113 @@
           "Next": "NotifyPipelineFailure"
         }
       ],
-      "Next": "ReadDataQualityReport"
+      "Next": "WaitForEtl"
+    },
+    "WaitForEtl": {
+      "Type": "Wait",
+      "Seconds": 5,
+      "Next": "CheckEtl"
+    },
+    "CheckEtl": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:glue:getJobRun",
+      "Parameters": {
+        "JobName": "${etl_job_name}",
+        "RunId.$": "$.etl.Id"
+      },
+      "ResultSelector": {
+        "State.$": "$.JobRun.JobRunState"
+      },
+      "ResultPath": "$.etlRun",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "NotifyPipelineFailure"
+        }
+      ],
+      "Next": "EtlFinished"
+    },
+    "EtlFinished": {
+      "Comment": "A failed job is started once more, then the run stops.",
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.etlRun.State",
+          "StringEquals": "SUCCEEDED",
+          "Next": "ReadDataQualityReport"
+        },
+        {
+          "And": [
+            {
+              "Or": [
+                {
+                  "Variable": "$.etlRun.State",
+                  "StringEquals": "FAILED"
+                },
+                {
+                  "Variable": "$.etlRun.State",
+                  "StringEquals": "ERROR"
+                },
+                {
+                  "Variable": "$.etlRun.State",
+                  "StringEquals": "TIMEOUT"
+                },
+                {
+                  "Variable": "$.etlRun.State",
+                  "StringEquals": "STOPPED"
+                },
+                {
+                  "Variable": "$.etlRun.State",
+                  "StringEquals": "EXPIRED"
+                }
+              ]
+            },
+            {
+              "Variable": "$.etl.Attempt",
+              "NumericLessThan": 2
+            }
+          ],
+          "Next": "LakehouseEtl"
+        },
+        {
+          "Or": [
+            {
+              "Variable": "$.etlRun.State",
+              "StringEquals": "FAILED"
+            },
+            {
+              "Variable": "$.etlRun.State",
+              "StringEquals": "ERROR"
+            },
+            {
+              "Variable": "$.etlRun.State",
+              "StringEquals": "TIMEOUT"
+            },
+            {
+              "Variable": "$.etlRun.State",
+              "StringEquals": "STOPPED"
+            },
+            {
+              "Variable": "$.etlRun.State",
+              "StringEquals": "EXPIRED"
+            }
+          ],
+          "Next": "NotifyPipelineFailure"
+        }
+      ],
+      "Default": "WaitForEtl"
     },
     "ReadDataQualityReport": {
       "Type": "Task",
