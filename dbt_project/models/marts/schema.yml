@@ -16,6 +16,18 @@ models:
         tests:
           - not_null
 
+      - name: engagement_rate
+        description: "Weighted rate: (total likes + total comments) / total views. Safe to compare between categories"
+        tests:
+          - not_null
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+                inclusive: true
+
+      - name: avg_engagement_ratio
+        description: "Mean of the per-video ratios. Shows the typical video; do not average it again across days"
+
       - name: views_rank_in_day
         tests:
           - not_null

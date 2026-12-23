@@ -1,4 +1,12 @@
+# Created only when quicksight_user_arn is set, so the pipeline also deploys in
+# an account without a QuickSight subscription.
+locals {
+  quicksight_count = var.quicksight_user_arn == "" ? 0 : 1
+}
+
 data "aws_iam_policy_document" "quicksight_assume_role" {
+  count = local.quicksight_count
+
   statement {
     actions = ["sts:AssumeRole"]
     principals {
@@ -9,11 +17,15 @@ data "aws_iam_policy_document" "quicksight_assume_role" {
 }
 
 resource "aws_iam_role" "quicksight_vpc_role" {
+  count = local.quicksight_count
+
   name               = "${var.project_name}-quicksight-vpc-role"
-  assume_role_policy = data.aws_iam_policy_document.quicksight_assume_role.json
+  assume_role_policy = data.aws_iam_policy_document.quicksight_assume_role[0].json
 }
 
 data "aws_iam_policy_document" "quicksight_vpc_policy" {
+  count = local.quicksight_count
+
   statement {
     sid = "QuickSightNetwork"
     actions = [
@@ -33,16 +45,20 @@ data "aws_iam_policy_document" "quicksight_vpc_policy" {
 }
 
 resource "aws_iam_role_policy" "quicksight_vpc_policy" {
-  role   = aws_iam_role.quicksight_vpc_role.id
+  count = local.quicksight_count
+
+  role   = aws_iam_role.quicksight_vpc_role[0].id
   name   = "${var.project_name}-quicksight-vpc-policy"
-  policy = data.aws_iam_policy_document.quicksight_vpc_policy.json
+  policy = data.aws_iam_policy_document.quicksight_vpc_policy[0].json
 }
 
 resource "aws_quicksight_vpc_connection" "lakehouse" {
+  count = local.quicksight_count
+
   vpc_connection_id  = "${var.project_name}-vpc-connection"
   name               = "${var.project_name}-vpc-connection"
   aws_account_id     = data.aws_caller_identity.current.account_id
-  role_arn           = aws_iam_role.quicksight_vpc_role.arn
+  role_arn           = aws_iam_role.quicksight_vpc_role[0].arn
   security_group_ids = [aws_security_group.glue_components.id]
   subnet_ids         = [aws_subnet.lakehouse_a.id, aws_subnet.lakehouse_b.id, aws_subnet.lakehouse_c.id]
 
@@ -50,6 +66,8 @@ resource "aws_quicksight_vpc_connection" "lakehouse" {
 }
 
 resource "aws_quicksight_data_source" "redshift" {
+  count = local.quicksight_count
+
   aws_account_id = data.aws_caller_identity.current.account_id
   data_source_id = "${var.project_name}-redshift"
   name           = "${var.project_name} Redshift"
@@ -66,12 +84,12 @@ resource "aws_quicksight_data_source" "redshift" {
   credentials {
     credential_pair {
       username = var.redshift_admin_username
-      password = var.redshift_admin_password
+      password = local.redshift_password
     }
   }
 
   vpc_connection_properties {
-    vpc_connection_arn = aws_quicksight_vpc_connection.lakehouse.arn
+    vpc_connection_arn = aws_quicksight_vpc_connection.lakehouse[0].arn
   }
 
   ssl_properties {
@@ -94,6 +112,8 @@ resource "aws_quicksight_data_source" "redshift" {
 }
 
 resource "aws_quicksight_data_set" "category_daily_performance" {
+  count = local.quicksight_count
+
   aws_account_id = data.aws_caller_identity.current.account_id
   data_set_id    = "${var.project_name}-category-daily-performance"
   name           = "Category Daily Performance"
@@ -103,7 +123,7 @@ resource "aws_quicksight_data_set" "category_daily_performance" {
     physical_table_map_id = "category-daily-summary"
 
     relational_table {
-      data_source_arn = aws_quicksight_data_source.redshift.arn
+      data_source_arn = aws_quicksight_data_source.redshift[0].arn
       schema          = "gold"
       name            = "category_daily_summary"
 

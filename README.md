@@ -10,6 +10,8 @@
 
 ## 🏗️ Architecture
 
+> **Version status.** The code on this branch is the December 2026 upgrade: Silver on Iceberg, SCD Type 2 history, dbt as a private pipeline step, cost limits and one-click deployment. It is tested locally on Spark and Iceberg with the full US and India files. The diagrams and screenshots below are still from the earlier deployed version and will be replaced after the next AWS run.
+
 ![AWS architecture diagram](screenshots/AWS_Architecture_Diagram-Dark.png)
 
 <p align="justify"><em>Architecture diagram extracted with the help of an AI LLM (ChatGPT) from my description of the deployed design, then checked by me against the Terraform code. If the picture and the code ever differ, the code in <code>terraform/</code> and <code>step_functions/</code> is the source of truth.</em></p>
@@ -18,7 +20,7 @@
 
 ![Event-driven batch pipeline flowchart](screenshots/AWS_Event-Driven_Batch_Pipeline_Flowchart.png)
 
-<p align="justify">A daily <strong>EventBridge Scheduler</strong> run also fires the same state machine with an empty <code>triggeredKey</code>, so Bronze → Silver reprocesses the full Bronze prefix as a backstop even if no new file lands that day.</p>
+<p align="justify">A daily <strong>EventBridge Scheduler</strong> run also fires the same state machine with an empty <code>triggeredKey</code>, so Bronze → Silver reprocesses every file under <code>bronze/youtube/</code> as a backstop even if no new file lands that day. Each file is judged on its own, so one bad file cannot hide behind good ones.</p>
 
 ## ✅ Every AWS service this project actually uses
 
@@ -26,22 +28,20 @@
 
 | Service | Resource(s) in this repo | Role |
 |---|---|---|
-| **S3** | `s3.tf` | Bronze/Silver/Gold/Quarantine/DQ-reports/Control (Gold watermark) data lake, versioned, encrypted, public access blocked |
+| **S3** | `s3.tf` | Bronze/Silver/Gold/Quarantine/DQ-reports/Control data lake, versioned, encrypted, public access blocked |
 | **Lambda** | `lambda.tf` | Thin S3-event trigger - starts Step Functions, does no data processing |
-| **Step Functions** | `step_functions.tf`, `step_functions/state_machine.json` | Orchestration: DQ branching, crawler wait/retry, success/failure handling |
-| **Glue (Spark ETL)** | `glue.tf` - `bronze-to-silver`, `silver-to-gold` jobs (Glue 5.1, G.1X workers) | Distributed transform + aggregate; Silver->Gold supports an opt-in incremental watermark+`MERGE` mode via `gold_incremental_mode` (default: full refresh); also writes a second, additive Apache Iceberg copy of Gold (`--datalake-formats=iceberg`) to `gold-iceberg/` for native ACID/time-travel querying |
-| **Glue Data Catalog + Crawler** | `glue.tf` - `silver-crawler` | Schema discovery for Silver Parquet; the Iceberg Gold table self-registers in the same catalog on write (calling the Glue API from inside the VPC via a dedicated interface endpoint in `networking.tf`), no separate crawler needed |
-| **Redshift Serverless** | `redshift.tf` - private, 3-AZ, `publicly_accessible = false` | Gold warehouse (`gold.category_daily_summary`), loaded via JDBC `MERGE`/`TRUNCATE+INSERT` - unaffected by the Iceberg addition below |
-| **Athena** | `athena.tf` - `youtube-lakehouse-detail` workgroup, 2 saved queries | Ad-hoc per-video Silver queries, plus ACID/time-travel queries against the Iceberg Gold table (`category_daily_summary_iceberg`) |
+| **Step Functions** | `step_functions.tf`, `step_functions/state_machine.json` | Orchestration: Glue → quality gate → Glue → dbt, retries, two-hour limit, failure e-mail |
+| **Glue (Spark ETL)** | `glue.tf` - `bronze-to-silver`, `silver-to-gold` jobs (Glue 5.1, G.1X workers) | Validate, deduplicate, aggregate, and keep the SCD Type 2 video history. Optional incremental mode with one watermark per region |
+| **Glue Data Catalog + Apache Iceberg** | `glue.tf`, `src/lakehouse_tables.py` | Three Iceberg tables: `silver_videos`, `gold_category_daily_summary`, `gold_dim_video`. The jobs create and update them, so there is no crawler |
+| **Redshift Serverless** | `redshift.tf` - private, 3 AZs | Gold warehouse. Loaded through a stage table in one transaction. A daily RPU-hour limit stops runaway cost |
+| **Athena** | `athena.tf` - `youtube-lakehouse-detail` workgroup, 5 saved queries | Per-video detail, title history, point-in-time join, Iceberg snapshots |
 | **QuickSight** | `quicksight.tf` - VPC connection, Redshift data source, `category-daily-performance` dataset | BI dashboard on Gold |
 | **SNS** | `sns.tf` | Pipeline/DQ failure alerts |
-| **CloudWatch** | via Glue/Lambda logging flags | Logs + metrics |
+| **CloudWatch** | `monitoring.tf` | Logs, one dashboard, alarms for a hung pipeline and a failed trigger |
 | **EventBridge Scheduler** | `eventbridge.tf` | Daily backstop trigger |
 | **Secrets Manager** | `iam.tf` - `youtube-lakehouse-youtube-data-api-key`, `youtube-lakehouse-redshift-credentials` | YouTube API key + Redshift credentials |
-| **dbt** | `dbt_project/` | Generic + business-rule tests on the warehouse |
-| **GitHub Actions** | `.github/workflows/ci.yml` | pytest + `terraform fmt`/`validate` + `dbt parse` on every push |
-
-<p align="justify">If you're wondering "do I need S3? Redshift? Athena?" - yes, all of the above, no more and no less. There is nothing else to add.</p>
+| **CodeBuild + dbt** | `dbt.tf`, `dbt_project/` | Last step of every run: seed, models, 29 tests and docs, inside the VPC with no internet access |
+| **GitHub Actions** | `.github/workflows/` | CI on every push. Deploy: tests → plan → approval → apply → live check. Destroy: one click. Signs in with OIDC, so no AWS key is stored |
 
 ## 📂 Project Structure
 
@@ -55,6 +55,7 @@ event-driven-batch-lakehouse-on-aws/
 │   ├── lambda/
 │   │   └── trigger_pipeline.py     # Thin S3-event → Step Functions starter
 │   ├── transform_logic.py          # Pure, unit-testable validation/aggregation logic
+│   ├── lakehouse_tables.py         # Iceberg tables and the SCD Type 2 MERGE
 │   ├── api_client.py               # YouTube Data API v3 client (retry/backoff)
 │   └── category_enrichment.py      # Parses category API responses
 │
@@ -65,15 +66,21 @@ event-driven-batch-lakehouse-on-aws/
 │   ├── s3.tf, networking.tf, iam.tf
 │   ├── lambda.tf, glue.tf, step_functions.tf, eventbridge.tf
 │   ├── redshift.tf, athena.tf, quicksight.tf, sns.tf
+│   ├── dbt.tf, monitoring.tf
 │   └── terraform.tfvars.example    # Template - copy, never commit the real file
 │
 ├── scripts/
-│   └── run_dbt_step.sh             # Guarded publicly_accessible open/close + dbt seed/run/test + docs generate in one deterministic pass
+│   ├── build_dbt_bundle.sh         # Packs Python + dbt + this project so dbt runs without internet
+│   └── e2e_check.py                # Live check: upload → gate → Iceberg → SCD2 → Redshift → dbt mart
+│
+├── bootstrap/
+│   └── github-oidc.yaml            # One-time: state bucket, GitHub sign-in roles, monthly budget
 │
 ├── dbt_project/                    # Warehouse-side tests on Gold
 │
 ├── tests/                          # pytest - runs with no AWS account needed
 │   ├── test_transform_logic.py
+│   ├── test_glue_jobs_spark.py     # Runs both Glue scripts on real Spark and real Iceberg
 │   ├── test_api_client.py
 │   ├── test_category_enrichment.py
 │   └── test_trigger_pipeline.py
@@ -88,9 +95,8 @@ event-driven-batch-lakehouse-on-aws/
 │   └── PRODUCTION_DEPLOYMENT.md
 │
 ├── screenshots/                    # Dashboard + pipeline proof (see below)
-├── .github/workflows/              # CI: pytest + terraform fmt/validate + dbt parse
-├── requirements.txt / requirements-dbt.txt
-├── Makefile
+├── .github/workflows/              # ci.yml, deploy.yml, destroy.yml
+├── requirements.txt / requirements-spark.txt / requirements-dbt.txt
 └── LICENSE                         # All rights reserved (view and evaluate only)
 
 ```
@@ -99,10 +105,10 @@ event-driven-batch-lakehouse-on-aws/
 
 - AWS account with billing alert configured (this project is designed to run for a few dollars and be torn down - see [Teardown](#-teardown--cost-control))
 - AWS CLI v2, configured with credentials that can create IAM/S3/Glue/Redshift/QuickSight/Step Functions resources
-- Terraform ≥ 1.7 (`versions.tf` requires `>= 1.7.0`; CI uses 1.7.5)
+- Terraform ≥ 1.10 only if you deploy from your own machine; GitHub Actions brings its own
 - Python 3.11+ (matches Glue 5.1's Python runtime)
-- A YouTube Data API v3 key ([console.cloud.google.com](https://console.cloud.google.com) → enable "YouTube Data API v3" → create credentials)
-- A QuickSight account in **Enterprise** edition (required: the stack creates a QuickSight VPC connection to the private Redshift workgroup, and VPC connections need Enterprise) and your QuickSight user ARN
+- Optional: a YouTube Data API v3 key ([console.cloud.google.com](https://console.cloud.google.com) → enable "YouTube Data API v3" → create credentials)
+- Optional: a QuickSight account in **Enterprise** edition (VPC connections need it) and your QuickSight user ARN. Without the ARN everything except QuickSight is deployed
 - Git and a GitHub account (see the push section below if this is your first time)
 
 ## 🔀 First time: push this project to GitHub
@@ -153,139 +159,38 @@ pytest tests/ -v
 
 <p align="justify">These exercise validation rules, region resolution, deduplication, schema drift detection, the DQ report formula, API retry/backoff, category-response parsing, and the Lambda trigger - all without touching AWS. Green tests here catch most logic bugs before they cost you a <code>terraform apply</code>.</p>
 
-### 3. Configure Terraform variables
+### 3. One-time AWS and GitHub setup
 
-```bash
-cd terraform
-cp terraform.tfvars.example terraform.tfvars
-
-```
-
-<p align="justify">Edit <code>terraform.tfvars</code> and fill in <code>alert_email</code> and <code>quicksight_user_arn</code>. <strong>Never put the Redshift password in this file</strong> - it's supplied through an environment variable instead:</p>
-
-```bash
-export TF_VAR_redshift_admin_password='use-a-strong-password-here'
-
-```
+<p align="justify">Deploy <code>bootstrap/github-oidc.yaml</code> once in CloudFormation. It makes the Terraform state bucket, two GitHub sign-in roles and a monthly budget. Then create a GitHub environment called <code>aws</code> with yourself as required reviewer, and add the repository secrets <code>AWS_ACCOUNT_ID</code> and <code>ALERT_EMAIL</code> (optional: <code>QUICKSIGHT_USER_ARN</code>, <code>YOUTUBE_API_KEY</code>). Every click is in <a href="docs/PRODUCTION_DEPLOYMENT.md">docs/PRODUCTION_DEPLOYMENT.md</a>.</p>
 
 ### 4. Deploy
 
-```bash
-terraform init
-terraform validate
-terraform plan
+<p align="justify">GitHub → <strong>Actions → Deploy → Run workflow</strong>. It runs the tests, shows the Terraform plan, waits for your approval, applies exactly that plan, and then checks the live pipeline from upload to dbt mart. Confirm the SNS e-mail when it arrives, or failure alerts will not reach you.</p>
 
-```
+### 5. Load the real data
 
-<p align="justify">Read the plan before applying - always. Then:</p>
+<p align="justify">Download the CSVs from <a href="https://www.kaggle.com/datasets/datasnaek/youtube-new">Kaggle &quot;YouTube Trending Video&quot; dataset</a> and upload them one at a time. <strong>Keep the original filenames</strong>: the region comes from the first two letters.</p>
 
 ```bash
-terraform apply -var="redshift_admin_password=$TF_VAR_redshift_admin_password"
-
+aws s3 cp sample_data/USvideos.csv s3://<bucket>/bronze/youtube/
+aws s3 cp sample_data/INvideos.csv s3://<bucket>/bronze/youtube/
 ```
 
-<p align="justify">Confirm the SNS subscription email that lands in your inbox - pipeline failure alerts won't reach you until you do.</p>
+<p align="justify">Each upload starts one full run: Glue, quality gate, Glue, dbt. Nothing else has to be started by hand.</p>
 
-### 5. Store the YouTube API key in Secrets Manager
+### 6. Build the QuickSight dashboard
 
-<p align="justify">Terraform creates the secret container; you populate the value (never in code, never in tfvars):</p>
-
-```bash
-aws secretsmanager put-secret-value \
-  --secret-id youtube-lakehouse-youtube-data-api-key \
-  --secret-string 'YOUR_YOUTUBE_API_KEY'
+<p align="justify">Terraform makes the VPC connection, data source and dataset. The visuals are built by hand. In the <code>Category Daily Performance</code> dataset choose <strong>Create analysis</strong>, then add this calculated field and use it wherever categories are compared:</p>
 
 ```
-
-### 6. Get the data
-
-```bash
-mkdir -p sample_data
-
+engagement_rate = (sum({total_likes}) + sum({total_comments})) / sum({total_views})
 ```
 
-<p align="justify">Download the CSVs from <a href="https://www.kaggle.com/datasets/datasnaek/youtube-new">Kaggle &quot;YouTube Trending Video&quot; dataset</a> into <code>sample_data/</code>. <strong>Keep the original filenames</strong> (<code>USvideos.csv</code>, <code>INvideos.csv</code>, ...) - the pipeline resolves <code>region</code> from the filename, not from file content. A renamed file intentionally fails the <code>UNKNOWN_REGION</code> rule.</p>
+<p align="justify"><code>avg_engagement_ratio</code> is a different number: the mean of the per-video ratios. Averaging it again across days gives every day the same weight, whether it had 1 video or 90. For Entertainment in India the two give 2.7% and 1.8%.</p>
 
-### 7. Upload to trigger the pipeline
+### 7. Destroy
 
-```bash
-aws s3 cp sample_data/USvideos.csv s3://$(terraform output -raw lakehouse_bucket_name)/bronze/youtube/USvideos.csv
-
-```
-
-<p align="justify">Each upload independently triggers Lambda → Step Functions. Watch it in the Step Functions console (<code>youtube-lakehouse-batch-pipeline</code>) until it reaches <code>SUCCEEDED</code>. Repeat for IN, GB, or any other region file you want loaded - each run is a full, safe recompute (see <a href="#-data-flow">Data Flow</a> below for why that's safe).</p>
-
-### 8. Verify the data landed
-
-<p align="justify">Redshift (Gold table row counts):</p>
-
-```bash
-SECRET_ARN=$(aws secretsmanager describe-secret \
-  --secret-id youtube-lakehouse-redshift-credentials \
-  --query ARN --output text)
-
-aws redshift-data execute-statement \
-  --workgroup-name youtube-lakehouse-wg \
-  --database youtube_lakehouse \
-  --sql "SELECT region, COUNT(*) FROM gold.category_daily_summary GROUP BY region" \
-  --secret-arn "$SECRET_ARN"
-
-```
-
-<p align="justify">Then <code>aws redshift-data describe-statement --id &lt;Id&gt;</code> and <code>get-statement-result</code> to see the counts.</p>
-
-<p align="justify">Athena (per-video Silver detail - the Terraform already saved two queries for you):</p>
-
-```bash
-aws athena start-query-execution \
-  --query-execution-context Database=youtube_lakehouse \
-  --work-group youtube-lakehouse-detail \
-  --named-query-id "$(aws athena list-named-queries --work-group youtube-lakehouse-detail --query 'NamedQueryIds[0]' --output text)"
-
-```
-
-<p align="justify">Or just open the Athena console, pick the <code>youtube-lakehouse-detail</code> workgroup, and run the saved <code>youtube-lakehouse-video-detail</code> or <code>youtube-lakehouse-likes-vs-comments</code> query directly - this is the easier path as a beginner.</p>
-
-### 9. dbt tests against the warehouse (guarded open/close script)
-
-<p align="justify">Redshift Serverless runs with <code>publicly_accessible = false</code> permanently baked in - that's what makes QuickSight's VPC connection work (see <a href="#8-dbt-seed-connection-timeout-on-a-redeploy---publicly_accessible--false-blocking-the-only-network-path-in">Production Problem #8</a>). But it also means dbt, running from your machine outside the VPC, has no network path to the workgroup at that setting - it'll hang for a few minutes and time out. Rather than hand-editing <code>redshift.tf</code> to flip it and remembering to flip it back, <code>publicly_accessible</code> is a Terraform variable now (<code>redshift_publicly_accessible</code> in <code>variables.tf</code>, default <code>false</code>), and <code>scripts/run_dbt_step.sh</code> drives the whole open-run-close sequence deterministically:</p>
-
-```bash
-cd dbt_project
-python3 -m pip install -r ../requirements-dbt.txt
-dbt deps
-cd ..
-chmod +x scripts/run_dbt_step.sh   # once
-export TF_VAR_redshift_admin_password='use-the-same-password-as-before'   # if not already exported
-./scripts/run_dbt_step.sh
-
-```
-
-<p align="justify">What it does, in order: reads your current public IP and passes it straight to Terraform as dbt_local_access_cidr (no manual CIDR editing, no pause-and-eyeball step anymore) → terraform apply -var="redshift_publicly_accessible=true" -var="dbt_local_access_cidr=&lt;your-ip&gt;/32" to open the workgroup, scoped to just that IP → dbt seed, dbt run, dbt test → terraform apply with no CIDR override, so it falls back to the unroutable 127.0.0.1/32 default, closing both the workgroup and the ingress rule back down. By the time it prints <code>Done.</code>, dbt has already succeeded and <code>gold.category_daily_summary</code> already has real data - go straight to Step 10.</p>
-
-<p align="justify"><strong>dbt docs (lineage graph):</strong> the script also runs <code>dbt docs generate --static</code> while the workgroup is still open, because generating the documentation catalog needs a live warehouse connection to read table and column metadata. It writes a single self-contained page to <code>dbt_project/target/static_index.html</code> (that folder is gitignored, so the screenshot below is the committed evidence). Once the workgroup is private again you don't need the warehouse to <em>read</em> the docs - just open that file in a browser and click the lineage-graph icon (bottom-right) to see source → staging → mart. If you prefer a local server instead, <code>dbt docs serve --profiles-dir . --port 8080</code> from <code>dbt_project/</code> also works without a warehouse connection, as long as the same <code>REDSHIFT_*</code> environment variables are set in that shell so the profile still loads. A failed docs step prints a warning but does not stop the script, so the workgroup is always closed at the end.</p>
-
-<p align="justify"><strong>If the script exits with an error partway through:</strong> <code>set -euo pipefail</code> stops it immediately, which leaves the workgroup <code>publicly_accessible = true</code> on purpose - so you can debug the live connection instead of losing it. Don't walk away from a failed run; either fix and rerun, or close it back up manually before you stop:</p>
-
-```bash
-terraform apply -var="redshift_admin_password=$TF_VAR_redshift_admin_password"
-
-```
-
-### 10. Build the QuickSight dashboard
-
-<p align="justify">⚠️ <strong>Do not run this step before Step 9 has finished successfully.</strong> Steps 1→9 have a hard ordering dependency - the workgroup has to go through its dbt-open/dbt-close cycle <em>before</em> QuickSight ever reads from it. Running this step out of order (as happened once during a redeploy - see <a href="#8-dbt-seed-connection-timeout-on-a-redeploy---publicly_accessible--false-blocking-the-only-network-path-in">Production Problem #8</a>) leaves the QuickSight dataset pointed at a workgroup that either has no data yet or, worse, is unreachable when Step 9 runs next. If a debugging session ever suggests jumping ahead "to fix an earlier error," that's the signal to stop and ask why before doing it.</p>
-
-<p align="justify">Terraform provisions the VPC connection, Redshift data source, and dataset - you build the visuals by hand (QuickSight analyses aren't cleanly Terraform-managed). In the QuickSight console:</p>
-
-1. Open the `Category Daily Performance` dataset (`youtube-lakehouse-category-daily-performance`) → **Create analysis**.
-2. Build at minimum: a bar chart of `total_views` by `category_name`, a line chart of `video_count` by `trending_date` colored by `region`, and a pivot table of `total_views` / `avg_engagement_ratio` grouped by `region` → `category_name`.
-3. **On the engagement-ratio field specifically:** set its aggregation to **Average**, not the default **Sum** - QuickSight's default rolls the field up as a sum across every category and trending date, which produces a meaningless number well above 1.
-4. **Share → Publish dashboard.**
-
-### 11. Capture proof before teardown
-
-<p align="justify">QuickSight access disappears the moment you <code>terraform destroy</code>. Screenshot everything <strong>before</strong> tearing anything down - see <a href="#-screenshots">Screenshots</a> below for exactly what to capture and where it goes.</p>
+<p align="justify">Take the screenshots, then run <strong>Actions → Destroy</strong> and type <code>DESTROY</code>.</p>
 
 ## 🔄 Data Flow
 
@@ -295,26 +200,29 @@ terraform apply -var="redshift_admin_password=$TF_VAR_redshift_admin_password"
 ### Silver (validated, cleaned, deduplicated) - `bronze_to_silver.py`
 - Spark reads the Bronze CSV distributed (no `.collect()` onto the driver).
 - Before row-level validation runs, the file's **header** is diffed against an explicit expected-columns list (`detect_schema_drift` in `transform_logic.py`): a genuinely new column is logged as a `SCHEMA_DRIFT` warning and passed through untouched (additive, non-breaking), while a missing *required* column fails the DQ gate immediately with a clear reason, instead of surfacing as a wall of confusing per-row `MISSING_REQUIRED_FIELD` rejects. The result is recorded in the DQ report under `schema_drift`.
-- Each row is validated **partition-by-partition** via `validate_and_clean_row`: required fields present, numeric fields parseable and non-negative, `trending_date` parseable, region resolved from filename.
+- Each row is validated **partition-by-partition** via `validate_and_clean_row`: required fields present, a real video ID (the India file has 518 rows with `#NAME?` or `#VALUE!`, left by Excel before the file was published), numeric fields parseable and non-negative, `trending_date` parseable, region resolved from filename.
 - Rows that fail any check are quarantined to `s3://<bucket>/quarantine/youtube/` partitioned by `quarantine_reason` - nothing is silently dropped.
 - Surviving rows are deduplicated on `(video_id, trending_date, region)` - this grain matters: it's what stops a legitimately repeated video on a different day, or the same video trending in two different regions, from being treated as an accidental duplicate.
-- A **data-quality report** (`total_bronze_rows`, `validity_rate`, `duplicate_rate`, `reasons` breakdown) is written to S3 and read back by Step Functions to decide whether to continue.
+- When duplicates carry different numbers, the row with the highest `views` (then likes, comments, dislikes) is kept. The counts are running totals, so that is the latest snapshot, and every run keeps the same row.
+- A **data-quality report** (`total_bronze_rows`, `validity_rate`, `duplicate_rate`, `reasons` breakdown, and the validity of each file under `files`) is written to S3 and read back by Step Functions to decide whether to continue.
+- **Silver is written only when the report passes.** A blocked file leaves Silver as it was, so none of its rows can reach Gold on a later run.
 - Category names are enriched via a live YouTube Data API v3 call, with the last-known-good reference JSON in S3 as a fallback if the API call fails.
-- Output is written to `s3://<bucket>/silver/youtube/`, partitioned by `region`/`trending_date`, with **dynamic partition overwrite** - a fresh run for one region/date only replaces that partition, leaving every other region and date untouched.
+- Output is the Iceberg table `silver_videos`, partitioned by `region`/`trending_date`. A run replaces only the partitions in its file, **in one atomic commit**: a reader sees the old rows or the new rows, never half of them.
 
 ### Gold (analytics-ready) - `silver_to_gold.py`
 - Every run re-reads the **entire** Silver dataset (all regions, all history so far) and does a full distributed `groupBy(category_id, trending_date, region)` aggregation - `video_count`, `total_views`, `total_likes`, `total_dislikes`, `total_comments`, `avg_views_per_video`, `avg_engagement_ratio`.
 - Category names are joined in **after** aggregation (joining before it would get silently dropped by the groupBy - it's neither a grouping key nor an aggregate).
 - Unknown category IDs are labeled explicitly (`Unknown (24)`) rather than dropped.
-- Written to S3 Gold (partitioned, overwrite) and loaded into Redshift via JDBC using a stage-table `TRUNCATE` + `INSERT` pattern - this is a **full refresh, not an incremental append** by default, which is what keeps every run consistent with zero risk of double-counting or partial state.
-- **Incremental mode (opt-in, off by default):** setting the Terraform variable `gold_incremental_mode = true` switches this job to watermark-based processing instead - it reads only Silver rows with `trending_date` newer than a watermark stored at `s3://<bucket>/control/gold_watermark.json`, **appends** (rather than overwrites) the new Gold partitions in S3, and `MERGE`s into Redshift instead of `TRUNCATE`+`INSERT`, advancing the watermark only after a successful write. Leaving the variable at its default (`false`) preserves the original full-refresh behavior byte-for-byte.
-- **Apache Iceberg copy (additive):** the same job also writes Gold as a real Apache Iceberg table (`youtube_lakehouse.category_daily_summary_iceberg`, `s3://<bucket>/gold-iceberg/category_daily_summary/`) via native Glue 5.1 Iceberg support (`--datalake-formats=iceberg`). In incremental mode this path also uses a genuine Iceberg `MERGE INTO`; in full-refresh mode it uses `overwritePartitions()`. This is a second, independent write - it runs after the flat-Parquet Gold write and before the Redshift load, and a failure here fails the job **before** the Redshift write, so the live Redshift/dbt/QuickSight path can never see a partial state because of it. It does not replace or feed the Redshift path in any way; it exists so Athena can run real ACID/snapshot/time-travel queries against Gold, addressing the "no modern table format" gap directly.
+- Written to the Iceberg table `gold_category_daily_summary` and loaded into Redshift via JDBC through a stage table. The swap into the live table is a `DELETE` + `INSERT` in one transaction, so a failure leaves the previous data in place. This is a **full refresh** by default, which keeps re-runs from double-counting.
+- **Incremental mode (opt-in, off by default):** setting the Terraform variable `gold_incremental_mode = true` switches this job to watermark-based processing instead - it reads only Silver rows newer than **that region's** watermark in `s3://<bucket>/control/gold_watermark.json`, replaces just those region/date partitions in the Iceberg table, and `MERGE`s into Redshift. The watermark advances only after a successful write, so a retry repeats the same work without adding rows. **Limit:** a corrected file for dates already loaded is not picked up in this mode; run a full refresh for that.
+- **Video history (SCD Type 2):** `gold_dim_video` keeps one row per version of a video's title, channel and category, with `effective_from`, `effective_to` and `is_current`. The versions are worked out from Silver and applied with one Iceberg `MERGE`, which closes the old version, adds the new one and removes a version that a corrected file has made untrue. Running it again changes nothing. In the US and India files 411 videos changed at least once, 428 changes in total.
+- Iceberg snapshots older than seven days are expired at the end of each run, always keeping the last five.
 
 ### Serving
-- **Redshift Serverless** (private VPC, 3 AZs, `publicly_accessible = false`) holds `gold.category_daily_summary` as the primary analytics table.
-- **Athena** queries Silver Parquet directly for ad hoc per-video detail without forcing everything through Redshift.
+- **Redshift Serverless** (private VPC, no internet gateway) holds `gold.category_daily_summary` and the dbt mart.
+- **Athena** reads the three Iceberg tables: per-video detail, title history, and the title a video had on a given day.
 - **QuickSight**, VPC-connected to Redshift, serves the published dashboard.
-- **dbt** runs generic + business-rule tests against the warehouse tables (uniqueness on the `(category_id, trending_date, region)` grain, non-null checks, accepted-value checks on `region`).
+- **dbt** is the last step of the pipeline. It builds the staging view and the mart and runs 29 tests. If a staging test fails, the mart is not rebuilt, so the last good mart stays.
 
 ## 🔧 Production Problems I Hit - And How I Fixed Them
 
@@ -396,6 +304,22 @@ resource "aws_vpc_endpoint" "glue" {
 
 <p align="justify">With <code>private_dns_enabled = true</code>, the same <code>glue.&lt;region&gt;.amazonaws.com</code> hostname the job already calls now resolves privately inside the VPC - no code or job-argument change needed anywhere. <strong>Takeaway:</strong> attaching a Glue job to a VPC connection (for Redshift, in this case) silently changes the network path for <em>every</em> AWS API call that job's own code makes, not just the JDBC traffic the connection was added for. Any new AWS SDK call added later - Iceberg's Glue Catalog client here - needs its own private network path (interface endpoint or NAT) even if unrelated services were already working fine.</p>
 
+### 13. Design review: five gaps that no failed run had shown me
+<p align="justify">A review of the code in December 2026, after the pipeline was already working, found five gaps. The new tests in <code>tests/test_glue_jobs_spark.py</code> fail on the old code and pass on the new code. <strong>Status:</strong> tested locally on Spark, including the full US and India files; the AWS redeploy is pending.</p>
+
+| Gap | Fix |
+|---|---|
+| Silver was written before the quality gate decided, so a blocked file's rows could reach Gold on the next good run | Silver is written only when the gate passes |
+| One incremental watermark for all regions: after US, an India file with the same dates was skipped | One watermark per region |
+| An incremental retry appended the same Gold rows to S3 again | Only the affected region/date partitions are replaced |
+| Among duplicates with different numbers (631 rows in the India file) an arbitrary one was kept | The highest counts win, so every run gives the same totals |
+| The daily backstop pointed at the bucket root instead of the Bronze folder | It reads `bronze/youtube/*.csv` and judges each file separately |
+
+<p align="justify">The Redshift swap also changed from <code>TRUNCATE</code> to <code>DELETE</code> + <code>INSERT</code> in one transaction, because Redshift commits a <code>TRUNCATE</code> immediately and a failure right after it would have left the live table empty.</p>
+
+### 14. Testing the upgrade on the real files found two more problems
+<p align="justify"><strong>Hundreds of videos sharing one ID.</strong> The new SCD Type 2 table showed one Indian "video" with 91 versions. Its ID was <code>#NAME?</code>. An ID that starts with <code>-</code> or <code>=</code> had been read by Excel as a formula before the dataset was published, so 518 rows with 216 different titles had lost their ID, and deduplication was merging them. Those rows now go to quarantine as <code>INVALID_VIDEO_ID</code>; the file still passes the gate with 98.6% valid rows. <strong>Out of memory.</strong> The first Iceberg write of Gold failed with <code>OutOfMemoryError</code> on a small heap: Iceberg's default "fanout" writer keeps one Parquet file open per partition, and there are 410 region/date partitions. The tables now turn fanout off, so Spark sorts the rows and keeps one file open per task. <strong>Takeaway:</strong> small made-up test files passed in both cases. Only the full real files showed the problems.</p>
+
 ## ✅ Key Takeaways
 
 - Demonstrates the Medallion Architecture (Bronze → Silver → Gold) on **real managed AWS services**, not local emulation.
@@ -404,20 +328,20 @@ resource "aws_vpc_endpoint" "glue" {
 - Schema drift is detected at the file level before row validation runs, and Gold supports an opt-in incremental load path (S3 watermark + Redshift `MERGE`) alongside the full-refresh default.
 - An explicit, tested, and **actually-triggered** data-quality gate with S3-quarantine, not just a checkbox that's always green.
 - Redshift Serverless runs fully private (no public endpoint) with a VPC-connected QuickSight dashboard on top.
-- Gold also lands as a genuine Apache Iceberg table (ACID, snapshots, time travel via Athena), written independently of the live Redshift/dbt/QuickSight path so it can never affect it.
-- Four VPC interface endpoints (Secrets Manager, Logs, STS, Glue) plus an S3 gateway endpoint keep every private-subnet AWS API call working with zero NAT Gateway cost.
-- dbt tests enforce grain uniqueness and business rules directly against the warehouse.
-- Full CI (pytest + `terraform fmt`/`validate` + `dbt parse`) on every push.
-- Every credential (API key, DB password) lives in Secrets Manager or an environment variable - never in a tracked file.
-- The Redshift public/private toggle dbt needs is a guarded script (`scripts/run_dbt_step.sh`) driven by a Terraform variable, not a manually-edited `.tf` file - one less way for a redeploy to end up in the wrong state.
+- Silver, Gold and the video history are Apache Iceberg tables: atomic commits, snapshots, time travel in Athena, and an SCD Type 2 `MERGE`.
+- The VPC has no internet gateway and no NAT gateway. Four interface endpoints and an S3 gateway endpoint carry every AWS call.
+- dbt runs inside the VPC as part of the pipeline, from one offline bundle, and enforces grain uniqueness and business rules.
+- Complete CI/CD: tests, plan, manual approval, apply, live end-to-end check and one-click destroy, with no stored AWS key.
+- The Redshift password is generated by Terraform. No credential is ever typed into a file.
+- Cost has limits, not only alerts: a daily Redshift limit that stops queries, one retry layer instead of two, a pipeline time limit, and a monthly budget e-mail.
 
 ## ⚖️ Trade-offs & Design Decisions
 
 <p align="justify"><strong>Region resolved from filename, not content.</strong> Simple and explicit, at the cost of requiring the uploader to keep Kaggle's original naming convention. The alternative (sniffing region from file content) would be more forgiving but far more fragile and harder to reason about.</p>
 
-**Full-refresh Gold by default, incremental built as opt-in.** Every Silver→Gold run reprocesses the entire historical Silver dataset by default - at this data volume the cost is trivial, and it eliminates a whole category of incremental-pipeline bugs (partial state, double-counting, drift between runs). That's no longer the only mode, though: setting `gold_incremental_mode = true` in Terraform switches the job to a watermark-based path - a `control/gold_watermark.json` file in S3 tracks the last processed `trending_date`, the Silver read is filtered to rows newer than that watermark, and the Redshift load switches from a `TRUNCATE + INSERT` to a `MERGE` keyed on `(category_id, trending_date, region)`. Full-refresh stays the default because it's simpler and safer at this scale - but the incremental path is real and tested, gated behind one Terraform variable, not just a stated intention.
+**Full-refresh Gold by default, incremental built as opt-in.** Every Silver→Gold run reprocesses the entire historical Silver dataset by default - at this data volume the cost is trivial, and it eliminates a whole category of incremental-pipeline bugs (partial state, double-counting, drift between runs). That's no longer the only mode, though: setting `gold_incremental_mode = true` in Terraform switches the job to a watermark-based path - a `control/gold_watermark.json` file in S3 tracks the last processed `trending_date` of each region, the Silver read is filtered to rows newer than that, and the Redshift load switches from a full swap to a `MERGE` keyed on `(category_id, trending_date, region)`. Full-refresh stays the default because it's simpler and safer at this scale - but the incremental path is real and tested, gated behind one Terraform variable, not just a stated intention.
 
-<p align="justify"><strong>Table format: Silver stays plain Parquet; Gold gets an additive Apache Iceberg copy alongside its existing Redshift path.</strong> Silver is Hive-partitioned Parquet under Glue Catalog - simple, and nothing downstream needs Iceberg's transactional features for detail-level data. Gold's live serving path (dbt → Redshift → QuickSight) already had genuine ACID/<code>MERGE</code> semantics before this addition - the JDBC load performs a real <code>MERGE INTO</code> (incremental mode) or <code>TRUNCATE</code>+<code>INSERT</code> (full refresh) directly against Redshift, so adding Iceberg doesn't change or improve that path. What it adds is a second, independent, genuinely Iceberg-format copy of Gold at <code>gold-iceberg/</code>, registered in the same Glue Catalog, so Athena can run real ACID commits, snapshot isolation, and <code>time-travel</code>/<code>DESCRIBE HISTORY</code> queries directly - the concrete "no modern table format" gap in a plain-Parquet lakehouse, demonstrated rather than just described. It's additive by design: if this write fails, it fails before the Redshift load runs, so the live Redshift/dbt/QuickSight path can't be affected by it either way.</p>
+<p align="justify"><strong>Table format: Iceberg for all lake tables.</strong> The first version kept Silver as plain Parquet with a crawler and Gold as Parquet plus a separate Iceberg copy. Iceberg everywhere removes the crawler and the double write, makes each load atomic, and gives the <code>MERGE</code> that SCD Type 2 needs. Delta Lake and Hudi solve the same problem; Glue, Athena and the Glue catalog support Iceberg natively, so a second format would add work without adding a capability.</p>
 
 <p align="justify"><strong>Duplicate rows quarantined, not scored as corruption.</strong> Chose to treat "the source file has redundant rows" and "the source file has malformed rows" as two different signals (see Production Problem #7) rather than lowering the DQ threshold to make the symptom go away. A lower threshold would have hidden genuinely bad data too; a formula that distinguishes the two doesn't.</p>
 
@@ -427,17 +351,22 @@ resource "aws_vpc_endpoint" "glue" {
 
 <p align="justify"><strong>Terraform for everything except the QuickSight analysis/dashboard itself.</strong> Data sources, datasets, and the VPC connection are all Terraform-managed; the analysis/visual layer is a one-time manual build, because Terraform's QuickSight analysis support is thin and account-specific (template ARNs, etc.) in a way that doesn't reproduce cleanly across accounts.</p>
 
-<p align="justify"><strong>A guarded toggle script over SSM port-forwarding for local dbt access.</strong> Once <code>publicly_accessible = false</code> was locked in as the permanent QuickSight-safe setting (Problem #5), dbt needed some way to reach a private workgroup from outside the VPC. SSM port-forwarding would let the workgroup stay private all the time - more setup, but it kills the open/close cycle entirely. For a portfolio project that isn't redeployed often, <code>scripts/run_dbt_step.sh</code> (open → run dbt → close, in one guarded pass) was the simpler trade: less infrastructure, at the cost of a brief public window during each dbt run.</p>
+<p align="justify"><strong>dbt in CodeBuild inside the VPC.</strong> Earlier, a script opened Redshift to one public IP, ran dbt from a laptop and closed it again. Now CodeBuild runs dbt next to Redshift, so the warehouse never has a public address and nobody has to run anything. The VPC has no internet, so Python, dbt and its packages travel in one zip. The cost is a bundle of about 160 MB to build on each deployment.</p>
+
+<p align="justify"><strong>SCD Type 2 only where it earns its place.</strong> Titles, channels and categories of a video do change, and "which title was shown when it earned those views" is a real question. Category names are simply overwritten (Type 1), because nobody needs the old spelling.</p>
+
+<p align="justify"><strong>Deployment is started by hand.</strong> A push runs the tests but does not deploy, because the running stack costs money by the hour. The workflow plans with a read-only role; only an approved job can use the role that changes AWS.</p>
 
 ## 📚 References, Licences and AI Use
 
-<p align="justify"><strong>Where the design comes from.</strong> The design follows published patterns rather than inventing new ones: the Medallion (Bronze/Silver/Gold) layering and the lakehouse idea, S3 event notifications to start the pipeline, Step Functions retries and error handling with the Glue <code>.sync</code> integration, a staging table plus <code>MERGE</code> for safe Redshift loads, Kimball's slowly changing dimensions for the incremental discussion, Apache Iceberg on Glue for the table-format copy, dbt data tests, and VPC endpoints instead of a NAT Gateway.</p>
+<p align="justify"><strong>Where the design comes from.</strong> The design follows published patterns rather than inventing new ones: the Medallion (Bronze/Silver/Gold) layering and the lakehouse idea, S3 event notifications to start the pipeline, Step Functions retries and error handling with the Glue <code>.sync</code> integration, a staging table plus <code>MERGE</code> for safe Redshift loads, Kimball's Type 2 slowly changing dimension for the video history, Apache Iceberg on Glue as the table format, dbt data tests, and VPC endpoints instead of a NAT Gateway.</p>
 
 - [Databricks: What is Medallion Architecture?](https://www.databricks.com/glossary/medallion-architecture) · [Armbrust et al., Lakehouse (CIDR 2021)](https://www.cidrdb.org/cidr2021/papers/cidr2021_paper17.pdf)
 - [Amazon S3 event notifications](https://docs.aws.amazon.com/AmazonS3/latest/userguide/EventNotifications.html) · [AWS Step Functions error handling](https://docs.aws.amazon.com/step-functions/latest/dg/concepts-error-handling.html) · [Start a Glue job with Step Functions](https://docs.aws.amazon.com/step-functions/latest/dg/connect-glue.html)
-- [AWS Glue job parameters](https://docs.aws.amazon.com/glue/latest/dg/aws-glue-programming-etl-glue-arguments.html) · [Glue crawlers](https://docs.aws.amazon.com/glue/latest/dg/add-crawler.html) · [Iceberg in AWS Glue](https://docs.aws.amazon.com/glue/latest/dg/aws-glue-programming-etl-format-iceberg.html) · [Athena and Iceberg](https://docs.aws.amazon.com/athena/latest/ug/querying-iceberg.html)
+- [AWS Glue job parameters](https://docs.aws.amazon.com/glue/latest/dg/aws-glue-programming-etl-glue-arguments.html) · [Iceberg in AWS Glue](https://docs.aws.amazon.com/glue/latest/dg/aws-glue-programming-etl-format-iceberg.html) · [Athena and Iceberg](https://docs.aws.amazon.com/athena/latest/ug/querying-iceberg.html)
 - [Redshift MERGE](https://docs.aws.amazon.com/redshift/latest/dg/r_MERGE.html) · [Merge by replacing existing rows (staging table)](https://docs.aws.amazon.com/redshift/latest/dg/merge-replacing-existing-rows.html) · [Kimball: Type 2 SCD](https://www.kimballgroup.com/data-warehouse-business-intelligence-resources/kimball-techniques/dimensional-modeling-techniques/type-2/)
 - [QuickSight VPC connections (Enterprise)](https://docs.aws.amazon.com/quicksight/latest/user/working-with-aws-vpc.html) · [Interface VPC endpoints](https://docs.aws.amazon.com/vpc/latest/privatelink/create-interface-endpoint.html) · [S3 gateway endpoints](https://docs.aws.amazon.com/vpc/latest/privatelink/vpc-endpoints-s3.html)
+- [Run dbt's build host in a VPC (CodeBuild)](https://docs.aws.amazon.com/codebuild/latest/userguide/vpc-support.html) · [OpenID Connect from GitHub to AWS](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws) · [Terraform S3 backend](https://developer.hashicorp.com/terraform/language/backend/s3)
 - [dbt data tests](https://docs.getdbt.com/docs/build/data-tests) · [dbt-utils](https://github.com/dbt-labs/dbt-utils) · [IAM security best practices](https://docs.aws.amazon.com/IAM/latest/UserGuide/best-practices.html)
 
 <p align="justify">The full list (44 references, each link checked on 15 October 2026), with the section each one supports, is in the project's implementation guide.</p>
@@ -503,9 +432,9 @@ git diff --cached | grep -iE "AKIA[0-9A-Z]{16}|aws_secret_access_key|secret_stri
 <p align="justify">This should return nothing. If it returns something, <strong>unstage it and fix the source</strong> before committing - don't commit-then-fix, since the secret is then in history even if you remove it in a later commit.</p>
 
 ### Where secrets actually live instead
-- **Redshift admin password** - never written to disk. Supplied only via `TF_VAR_redshift_admin_password` in the shell environment for the duration of `terraform apply`.
+- **Redshift admin password** - generated by Terraform and kept in Secrets Manager and in the private, encrypted state bucket. Nobody types it.
 - **YouTube API key** - stored in AWS Secrets Manager (`youtube-lakehouse-youtube-data-api-key`), read at runtime by the Glue job via `boto3`. Never appears in code, Terraform, or CI.
-- **AWS credentials for CI** - The test jobs (`pytest`, `terraform fmt`/`validate`, `dbt parse`) need no AWS credentials. A separate plan-only job on `main` runs `terraform plan` and reads its AWS keys, alert email, QuickSight user ARN and Redshift password from encrypted GitHub Actions secrets. It never applies changes.
+- **AWS access for GitHub** - no key is stored. GitHub signs in with a short-lived OIDC token that is accepted only from this repository. The deploy role also needs the approved `aws` environment. The account ID and e-mail are GitHub secrets, so logs hide them, and the plan file stays in the private state bucket.
 
 ### If a secret ever does slip into a commit
 <p align="justify">Don't just delete it in a new commit - the old commit still has it in history. Rotate the credential immediately (new API key / new Redshift password), then use <code>git filter-repo</code> or BFG Repo-Cleaner to purge it from history before the next push, and force-push only after confirming no one else has pulled the bad history.</p>
@@ -637,29 +566,20 @@ pytest tests/ -v
 
 ```
 
-<p align="justify">83 tests covering transformation logic, the DQ report formula (including the duplicate-vs-invalid distinction from Production Problem #7), region resolution, deduplication, schema drift detection, API retry behavior, category-response parsing, and Lambda trigger behavior - all without an AWS account.</p>
+<p align="justify">99 tests, no AWS account needed. They cover the validation rules, the quality report, deduplication, watermarks, the API client and the trigger. Twelve of them run the two real Glue scripts on Spark 3.5.6 with real Iceberg tables, including the SCD Type 2 <code>MERGE</code>, a failed load, a retry and a corrected file; only S3 (a folder) and Redshift (DuckDB) are replaced. Install <code>requirements-spark.txt</code> to include them.</p>
 
 ## 🧹 Teardown & Cost Control
 
-<p align="justify">QuickSight access disappears the moment the stack is destroyed, so capture screenshots first (see above). The S3 bucket is deliberately not <code>force_destroy</code>d, so empty it explicitly:</p>
-
-```bash
-aws s3 rm "s3://$(cd terraform && terraform output -raw lakehouse_bucket_name)" --recursive
-cd terraform
-terraform destroy -var="redshift_admin_password=$TF_VAR_redshift_admin_password"
-
-```
-
-<p align="justify">Read the destroy plan before confirming - same discipline as every apply. QuickSight's account subscription itself is separate from Terraform and isn't touched by <code>destroy</code>; cancel it separately in the QuickSight console if you're done with it entirely.</p>
+<p align="justify">QuickSight access disappears with the stack, so capture the screenshots first. Then run <strong>Actions → Destroy</strong> and type <code>DESTROY</code>. It empties the bucket, deletes everything Terraform made, and fails if a bucket, Redshift workgroup or VPC endpoint is left. The bootstrap stack stays for the next deployment. The QuickSight subscription is separate: cancel it in the QuickSight console if you are done with it.</p>
 
 ## 🗣️ Interview Story
 
 - **Bronze:** preserve source data as-is; region is derived from filename, not inferred from content.
-- **Silver:** validate, normalize, deduplicate, quarantine bad rows with reasons, write partitioned Parquet.
-- **Gold:** distributed category/day/region aggregation, full-refresh into a private warehouse by default, with an opt-in incremental watermark+`MERGE` path - plus an additive Apache Iceberg copy for ACID/time-travel querying via Athena, written independently of (and never able to affect) the live Redshift/dbt/QuickSight path.
-- **Orchestration:** Step Functions owns retries, DQ branching, crawler sequencing, and failure alerting - Lambda is intentionally thin.
+- **Silver:** validate, normalize, deduplicate, quarantine bad rows with reasons, commit to Iceberg only if the quality gate passes.
+- **Gold:** distributed category/day/region aggregation into Iceberg and a private warehouse, full refresh by default with an incremental option, plus an SCD Type 2 history of every video.
+- **Orchestration:** Step Functions owns retries, DQ branching, the dbt step and failure alerting - Lambda is intentionally thin.
 - **Data quality:** a real gate that has actually triggered on real data (see Production Problem #7) and was refined based on what tripped it - not a pipeline that's simply never seen messy input.
 - **Warehouse:** Redshift Serverless, fully private, VPC-connected BI.
-- **Ad hoc:** Athena reads Silver detail without forcing everything through Redshift.
+- **Ad hoc:** Athena reads Silver and the history tables without forcing everything through Redshift.
 - **Testing:** Python unit tests cover functional logic; dbt covers warehouse constraints and business rules; CI runs both plus Terraform validation on every push.
 - **Security:** Secrets Manager, private Redshift, encrypted S3, blocked public access, TLS-only S3, least-privilege runtime roles, and nothing sensitive ever committed to git.

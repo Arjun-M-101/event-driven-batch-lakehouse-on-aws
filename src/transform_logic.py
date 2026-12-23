@@ -126,6 +126,12 @@ def validate_and_clean_row(row: Mapping[str, Any], region: str | None) -> Valida
         if field not in source or source[field] is None or str(source[field]).strip() == "":
             return ValidationResult(source, "MISSING_REQUIRED_FIELD")
 
+    # "#NAME?" and "#VALUE!" are Excel errors: an id starting with "-" or "=" was
+    # read as a formula before the file was published. The real id is lost, and
+    # keeping the row would merge hundreds of different videos into one.
+    if str(source["video_id"]).strip().startswith("#"):
+        return ValidationResult(source, "INVALID_VIDEO_ID")
+
     category_id = parse_int_safe(source["category_id"])
     views = parse_int_safe(source["views"])
     likes = parse_int_safe(source["likes"])
@@ -163,32 +169,35 @@ def validate_and_clean_row(row: Mapping[str, Any], region: str | None) -> Valida
     return ValidationResult(clean)
 
 
-def dedupe_silver_rows(rows: Iterable[Mapping[str, Any]]) -> list[dict]:
-    seen: set[tuple[Any, ...]] = set()
-    output: list[dict] = []
-    for row in rows:
-        key = (row.get("video_id"), row.get("trending_date"), row.get("region"))
-        if key in seen:
-            continue
-        seen.add(key)
-        output.append(dict(row))
-    return output
+# Duplicate rows (same video, day and region) do not always carry the same
+# numbers. Keep the row with the highest counts: these are running totals, so
+# the highest is the latest snapshot. The Glue job applies this same order.
+DEDUPE_ORDER = ("views", "likes", "comment_count", "dislikes")
+
+
+def dedupe_rank(row: Mapping[str, Any]) -> tuple[int, ...]:
+    return tuple(int(row.get(column) or 0) for column in DEDUPE_ORDER)
 
 
 def dedupe_silver_rows_with_rejections(rows: Iterable[Mapping[str, Any]]) -> tuple[list[dict], list[dict]]:
-    seen: set[tuple[Any, ...]] = set()
-    accepted: list[dict] = []
+    """Keep one row per (video_id, trending_date, region), whatever the input order."""
+    best: dict[tuple[Any, ...], dict] = {}
     duplicates: list[dict] = []
     for row in rows:
         clean = dict(row)
         key = (clean.get("video_id"), clean.get("trending_date"), clean.get("region"))
-        if key in seen:
-            clean["quarantine_reason"] = DUPLICATE_ROW
-            duplicates.append(clean)
+        kept = best.get(key)
+        if kept is None:
+            best[key] = clean
             continue
-        seen.add(key)
-        accepted.append(clean)
-    return accepted, duplicates
+        if dedupe_rank(clean) > dedupe_rank(kept):
+            best[key], clean = clean, kept
+        duplicates.append({**clean, "quarantine_reason": DUPLICATE_ROW})
+    return list(best.values()), duplicates
+
+
+def dedupe_silver_rows(rows: Iterable[Mapping[str, Any]]) -> list[dict]:
+    return dedupe_silver_rows_with_rejections(rows)[0]
 
 
 def build_category_daily_summary(rows: Iterable[Mapping[str, Any]], category_lookup: Mapping[int, str]) -> list[dict]:
@@ -243,3 +252,40 @@ def data_quality_report(total_rows: int, clean_rows: int, rejected_rows: Iterabl
         "pass": validity_rate >= threshold,
         "reasons": dict(reason_counts),
     }
+
+
+def file_quality(rows_by_file: Mapping[str, int], rejected_by_file: Mapping[str, int], threshold: float = 0.95) -> list[dict]:
+    """Validity of each source file. One bad file must not hide behind good ones
+    when a single run reads several files (the daily backstop)."""
+    output = []
+    for source_file, total in sorted(rows_by_file.items()):
+        rejected = int(rejected_by_file.get(source_file, 0))
+        validity_rate = ((total - rejected) / total) if total else 0.0
+        output.append({
+            "file": str(source_file).rstrip("/").split("/")[-1],
+            "total_rows": int(total),
+            "rejected_rows": rejected,
+            "validity_rate": round(validity_rate, 6),
+            "pass": validity_rate >= threshold,
+        })
+    return output
+
+
+def parse_watermarks(payload: Any) -> dict[str, str]:
+    """Read {"watermarks": {"US": "2018-06-14", ...}}.
+
+    The old format held one date for every region. It cannot say which regions
+    were loaded, so it is ignored: that reprocesses all history once, which is
+    safe because every incremental write replaces or merges on the grain."""
+    marks = payload.get("watermarks") if isinstance(payload, Mapping) else None
+    if not isinstance(marks, Mapping):
+        return {}
+    return {str(region): str(value) for region, value in marks.items() if value}
+
+
+def advance_watermarks(current: Mapping[str, str], loaded: Mapping[str, str]) -> dict[str, str]:
+    """Move each loaded region forward, never backwards. Other regions keep their date."""
+    merged = dict(current)
+    for region, value in loaded.items():
+        merged[region] = max(str(value), merged.get(region, ""))
+    return merged

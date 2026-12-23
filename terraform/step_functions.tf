@@ -5,7 +5,7 @@ resource "aws_sfn_state_machine" "batch_pipeline" {
   definition = templatefile("${path.module}/../step_functions/state_machine.json", {
     bronze_to_silver_job_name = aws_glue_job.bronze_to_silver.name
     silver_to_gold_job_name   = aws_glue_job.silver_to_gold.name
-    silver_crawler_name       = aws_glue_crawler.silver_crawler.name
+    dbt_project_name          = aws_codebuild_project.dbt.name
     sns_topic_arn             = aws_sns_topic.pipeline_alerts.arn
   })
 

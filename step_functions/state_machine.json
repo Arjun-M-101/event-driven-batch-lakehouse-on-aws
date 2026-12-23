@@ -1,6 +1,7 @@
 {
-  "Comment": "Production-shaped YouTube Lakehouse batch orchestration: Glue Bronze->Silver, DQ gate, Silver crawler, Glue Silver->Gold, SNS failure path.",
+  "Comment": "YouTube Lakehouse batch pipeline: Glue Bronze->Silver, data quality gate, Glue Silver->Gold with SCD Type 2, private dbt build, SNS on failure.",
   "StartAt": "BronzeToSilver",
+  "TimeoutSeconds": 7200,
   "States": {
     "BronzeToSilver": {
       "Type": "Task",
@@ -15,16 +16,29 @@
       },
       "ResultPath": "$.glueResult",
       "Retry": [
-  {
-    "ErrorEquals": ["Glue.AWSGlueException", "Glue.ConcurrentRunsExceededException", "States.TaskFailed"],
-    "IntervalSeconds": 30,
-    "MaxAttempts": 3,
-    "BackoffRate": 2.0
-  }
-],
+        {
+          "ErrorEquals": [
+            "Glue.ConcurrentRunsExceededException"
+          ],
+          "IntervalSeconds": 30,
+          "MaxAttempts": 20,
+          "BackoffRate": 1.0
+        },
+        {
+          "ErrorEquals": [
+            "Glue.AWSGlueException",
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 30,
+          "MaxAttempts": 1,
+          "BackoffRate": 2.0
+        }
+      ],
       "Catch": [
         {
-          "ErrorEquals": ["States.ALL"],
+          "ErrorEquals": [
+            "States.ALL"
+          ],
           "Next": "NotifyPipelineFailure"
         }
       ],
@@ -43,7 +57,9 @@
       "ResultPath": "$.dq",
       "Catch": [
         {
-          "ErrorEquals": ["States.ALL"],
+          "ErrorEquals": [
+            "States.ALL"
+          ],
           "Next": "NotifyPipelineFailure"
         }
       ],
@@ -55,58 +71,10 @@
         {
           "Variable": "$.dq.report.pass",
           "BooleanEquals": true,
-          "Next": "StartSilverCrawler"
-        }
-      ],
-      "Default": "NotifyDataQualityFailure"
-    },
-    "StartSilverCrawler": {
-      "Type": "Task",
-      "Resource": "arn:aws:states:::aws-sdk:glue:startCrawler",
-      "Parameters": {
-        "Name": "${silver_crawler_name}"
-      },
-      "Catch": [
-        {
-          "ErrorEquals": ["Glue.CrawlerRunningException"],
-          "Next": "WaitForCrawler"
-        },
-        {
-          "ErrorEquals": ["States.ALL"],
-          "Next": "NotifyPipelineFailure"
-        }
-      ],
-      "Next": "WaitForCrawler"
-    },
-    "WaitForCrawler": {
-      "Type": "Wait",
-      "Seconds": 10,
-      "Next": "GetCrawler"
-    },
-    "GetCrawler": {
-      "Type": "Task",
-      "Resource": "arn:aws:states:::aws-sdk:glue:getCrawler",
-      "Parameters": {
-        "Name": "${silver_crawler_name}"
-      },
-      "Catch": [
-        {
-          "ErrorEquals": ["States.ALL"],
-          "Next": "NotifyPipelineFailure"
-        }
-      ],
-      "Next": "CrawlerReady"
-    },
-    "CrawlerReady": {
-      "Type": "Choice",
-      "Choices": [
-        {
-          "Variable": "$.Crawler.State",
-          "StringEquals": "READY",
           "Next": "SilverToGold"
         }
       ],
-      "Default": "WaitForCrawler"
+      "Default": "NotifyDataQualityFailure"
     },
     "SilverToGold": {
       "Type": "Task",
@@ -118,16 +86,47 @@
         }
       },
       "Retry": [
-  {
-    "ErrorEquals": ["Glue.AWSGlueException", "Glue.ConcurrentRunsExceededException", "States.TaskFailed"],
-    "IntervalSeconds": 30,
-    "MaxAttempts": 3,
-    "BackoffRate": 2.0
-  }
-],
+        {
+          "ErrorEquals": [
+            "Glue.ConcurrentRunsExceededException"
+          ],
+          "IntervalSeconds": 30,
+          "MaxAttempts": 20,
+          "BackoffRate": 1.0
+        },
+        {
+          "ErrorEquals": [
+            "Glue.AWSGlueException",
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 30,
+          "MaxAttempts": 1,
+          "BackoffRate": 2.0
+        }
+      ],
       "Catch": [
         {
-          "ErrorEquals": ["States.ALL"],
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "NotifyPipelineFailure"
+        }
+      ],
+      "Next": "DbtBuild",
+      "ResultPath": null
+    },
+    "DbtBuild": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::codebuild:startBuild.sync",
+      "Parameters": {
+        "ProjectName": "${dbt_project_name}"
+      },
+      "ResultPath": null,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
           "Next": "NotifyPipelineFailure"
         }
       ],
@@ -152,7 +151,7 @@
       "Parameters": {
         "TopicArn": "${sns_topic_arn}",
         "Subject": "YouTube Lakehouse pipeline failed",
-        "Message.$": "States.Format('Execution {} failed during orchestration. Check Step Functions and Glue/CloudWatch logs.', $$.Execution.Name)"
+        "Message.$": "States.Format('Execution {} failed. Open it in Step Functions: the red step shows whether Glue, dbt or the report read failed.', $$.Execution.Name)"
       },
       "Next": "PipelineFailed"
     },

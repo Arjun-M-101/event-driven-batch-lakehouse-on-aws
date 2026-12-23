@@ -1,322 +1,110 @@
-# Production-Grade Deployment Guide — YouTube Lakehouse Batch
+# Deployment guide
 
-This guide is the direct replacement for the older v3 workaround path. It assumes the AWS account now allows Glue resources, so Glue remains enabled throughout.
+GitHub Actions deploys, checks and destroys the stack. You set it up once.
 
-## 1. Architecture
+## 1. One-time setup in AWS
 
-```text
-Kaggle CSV (USvideos.csv, GBvideos.csv, ...)
-        |
-        v
-S3 Bronze
-        |
- ObjectCreated
-        v
-     Lambda -------------- EventBridge daily backstop
-        |                             |
-        +-------------+---------------+
-                      v
-               Step Functions
-                      |
-          +-----------+-----------+
-          |                       |
-          v                       v
- Glue Bronze->Silver          DQ report
-          |
-          v
- S3 Silver / Parquet
-          |
-          +--> Glue Crawler --> Glue Data Catalog --> Athena detail
-          |
-          v
- Glue Silver->Gold
-          |
-     +----+-----+
-     |          |
-     v          v
-S3 Gold    Redshift Serverless
-                |
-                +--> dbt tests/models
-                +--> QuickSight
-```
+1. Open CloudFormation in **ap-south-1** → **Create stack** → **Upload a template file** → `bootstrap/github-oidc.yaml`.
+2. Stack name: `lakehouse-bootstrap`. Enter `BudgetEmail`. If this account already has a GitHub identity provider (IAM → Identity providers → `token.actions.githubusercontent.com`), set `CreateGitHubProvider` to `false`.
+3. Tick the IAM acknowledgement and create the stack. It takes about a minute.
 
-## 2. Prerequisites
+It makes the private Terraform state bucket, two roles and a monthly budget. For a fork, change the three GitHub parameters to your repository; the ids come from `https://api.github.com/repos/<owner>/<repo>`.
 
-- AWS account with access to create Glue, Redshift Serverless, Lambda, Step Functions, EventBridge Scheduler, Athena, Secrets Manager, and QuickSight resources.
-- AWS CLI v2.
-- Python 3.11+ locally.
-- Terraform 1.7+.
-- Kaggle account for the YouTube Trending Video Statistics dataset.
-- YouTube Data API v3 key.
-- QuickSight signup completed once.
+| Role | Who can use it | What it can do |
+|---|---|---|
+| `youtube-lakehouse-ci-plan` | The `main` branch | Read the account and write the plan to the state bucket |
+| `youtube-lakehouse-ci-deploy` | Only a job in the approved `aws` environment | Change AWS. For IAM: only roles named `youtube-lakehouse-*`, and never the two CI roles |
 
-The Terraform project pins the AWS provider to the current 6.x generation and uses Glue 5.1 for the ETL runtime.
+The deploy role is broad because the project uses many services. What protects it is the approval, the single repository it trusts, and tokens that last at most two hours.
 
-## 3. AWS account and billing protection
+## 2. One-time setup in GitHub
 
-Create a zero-spend budget/alert before deploying. It is an alert, not a hard spending limit. Always tear down the demo resources after verification.
+1. **Settings → Environments → New environment** → `aws` → tick **Required reviewers**, add yourself, save. Leave "Prevent self-review" off.
+2. In the same page set **Deployment branches** to `main` only.
+3. **Settings → Secrets and variables → Actions → New repository secret:**
 
-## 4. AWS CLI authentication
+| Secret | Needed | Value |
+|---|---|---|
+| `AWS_ACCOUNT_ID` | yes | 12 digits. A secret only so that logs hide it |
+| `ALERT_EMAIL` | yes | Gets the failure e-mails |
+| `QUICKSIGHT_USER_ARN` | for the dashboard | `aws quicksight list-users --aws-account-id <id> --namespace default --region <QuickSight home region>` |
+| `YOUTUBE_API_KEY` | no | Without it the bundled category list is used |
 
-For the personal sandbox flow, use the dedicated deployment identity described in the original v3 guide. Do not create root access keys.
+Delete the old secrets `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `REDSHIFT_ADMIN_PASSWORD`, and deactivate that access key in IAM.
+
+## 3. Deploy
+
+**Actions → Deploy → Run workflow** on `main`.
+
+1. **Tests:** pytest with Spark and Iceberg, Terraform validate, dbt parse, template checks.
+2. **Plan:** builds the dbt bundle and shows the Terraform plan. Read it.
+3. **Approve:** Review deployments → `aws` → Approve and deploy.
+4. **Apply:** exactly the reviewed plan. A first deployment takes about 10 to 15 minutes, mostly Redshift and VPC endpoints.
+5. **Live check:** uploads three small files for countries that the demo data does not use (JP, MX, KR) and checks Silver, SCD Type 2, Redshift, the dbt mart and the quality gate. It removes its files and Silver rows afterwards.
+
+Confirm the SNS subscription e-mail as soon as it arrives. The bad MX file sends one failure e-mail on purpose.
+
+## 4. Load data
 
 ```bash
-aws configure
-aws sts get-caller-identity
+aws s3 cp USvideos.csv s3://<bucket>/bronze/youtube/
+aws s3 cp INvideos.csv s3://<bucket>/bronze/youtube/
 ```
 
-## 5. QuickSight one-time setup
+Keep the file names; the first two letters are the region. Expected flow in Step Functions:
 
-QuickSight requires a one-time account signup before Terraform can create the VPC connection/data source/dataset resources.
+`BronzeToSilver → ReadDataQualityReport → DataQualityGate → SilverToGold → DbtBuild → PipelineSucceeded`
 
-```bash
-aws quicksight list-users \
-  --aws-account-id "$(aws sts get-caller-identity --query Account --output text)" \
-  --namespace default
-```
+Expected numbers with the Kaggle files:
 
-Copy the `Arn` value for your QuickSight user into `terraform/terraform.tfvars` as `quicksight_user_arn`.
+| | US | IN |
+|---|---|---|
+| Rows in the file | 40,949 | 37,352 |
+| Rejected (`INVALID_VIDEO_ID`) | 0 | 518 |
+| Duplicates | 50 | 4,569 |
+| Rows in Silver | 40,899 | 32,265 |
+| Validity rate | 100% | 98.6% |
+| Gold rows | 2,864 | 2,366 |
+| Videos in the history table | 6,351 | 16,305 |
+| Attribute changes found | 140 | 288 |
 
-## 6. Prepare Terraform
+## 5. Look at the results
 
-```bash
-cd terraform
-cp terraform.tfvars.example terraform.tfvars
-```
+- **Athena** → workgroup `youtube-lakehouse-detail` → Saved queries: `title-history`, `title-on-that-day`, `table-snapshots`, `video-detail`, `likes-vs-comments`.
+- **Redshift** → Query editor v2: `SELECT region, COUNT(*), SUM(total_views) FROM gold.category_daily_summary GROUP BY region;` The dbt mart is `marts_marts.fct_category_daily_performance`.
+- **CodeBuild** → `youtube-lakehouse-dbt` → the build log ends with `PASS=32`.
+- **dbt docs:** `aws s3 cp s3://<bucket>/dbt-docs/index.html dbt-docs.html`, then open the file.
+- **CloudWatch** → Dashboards → `youtube-lakehouse-pipeline`.
+- **QuickSight:** see step 6 of the README.
 
-Set:
-
-```hcl
-aws_region                = "ap-south-1"
-environment               = "dev"
-project_name              = "youtube-lakehouse"
-alert_email               = "your-real-email@example.com"
-quicksight_user_arn       = "arn:aws:quicksight:ap-south-1:<account-id>:user/default/<user-name>"
-min_dq_pass_rate          = 0.95
-```
-
-Set the password only in the shell:
-
-```bash
-export TF_VAR_redshift_admin_password='your-strong-password'
-```
-
-## 7. Deploy
-
-```bash
-terraform init
-terraform fmt -recursive
-terraform validate
-terraform plan
-terraform apply
-```
-
-After apply, confirm the SNS email subscription. Until the email subscription is confirmed, the alert path is not useful.
-
-## 8. Store the YouTube API key
-
-```bash
-aws secretsmanager put-secret-value \
-  --secret-id youtube-lakehouse-youtube-data-api-key \
-  --secret-string 'YOUR_YOUTUBE_API_KEY'
-```
-
-The API key is not hardcoded in Python or Terraform source.
-
-## 9. Local unit tests
-
-```bash
-cd ..
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-pytest tests/ -v
-```
-
-The unit test suite is intentionally independent of live Glue/Spark/AWS APIs. It covers the functional core.
-
-## 10. Upload source data
-
-Use the original country-specific filenames.
-
-```bash
-BUCKET=$(cd terraform && terraform output -raw lakehouse_bucket_name)
-aws s3 cp sample_data/USvideos.csv "s3://${BUCKET}/bronze/youtube/USvideos.csv"
-aws s3 cp sample_data/GBvideos.csv "s3://${BUCKET}/bronze/youtube/GBvideos.csv"
-```
-
-One country proves the full path. Two or more countries prove that region is a true part of the analytical grain.
-
-Do not rename the files to `trending.csv`.
-
-## 11. Verify the orchestration
-
-AWS Console -> Step Functions -> `youtube-lakehouse-batch-pipeline`.
-
-Expected flow:
-
-`BronzeToSilver -> ReadDataQualityReport -> DataQualityGate -> StartSilverCrawler -> WaitForCrawler -> GetCrawler -> SilverToGold -> PipelineSucceeded`
-
-A DQ failure branches to an SNS notification and `PipelineFailed`.
-
-## 12. Verify Glue
-
-Check the Glue jobs:
-
-- `youtube-lakehouse-bronze-to-silver`
-- `youtube-lakehouse-silver-to-gold`
-
-The Bronze job should write partitioned Parquet under:
-
-`s3://<bucket>/silver/youtube/region=<REGION>/trending_date=<DATE>/`
-
-Bad rows and duplicate rows go to the quarantine prefix with explicit `quarantine_reason` values.
-
-## 13. Verify the DQ report
-
-The Step Functions state machine reads the JSON report from:
-
-`s3://<bucket>/dq-reports/bronze-to-silver/<execution-name>.json`
-
-Important fields include:
-
-- `total_bronze_rows`
-- `validated_clean_rows`
-- `rejected_validation_rows`
-- `duplicate_rows`
-- `pass_rate`
-- `validity_rate`
-- `threshold`
-- `pass`
-- `reasons`
-
-The gate compares `validity_rate = (clean rows + duplicate rows) / total rows` with the threshold. Duplicates are still quarantined, but they do not count as corrupt rows (see Production Problem #7 in the README). The default threshold is 0.95 and can be changed with `min_dq_pass_rate`.
-
-## 14. Verify Redshift
-
-```bash
-aws redshift-serverless get-workgroup \
-  --workgroup-name "$(cd terraform && terraform output -raw redshift_workgroup_name)"
-```
-
-Use Query Editor v2 and run:
+Time travel in Athena, with a `snapshot_id` from the `table-snapshots` query:
 
 ```sql
-SELECT *
-FROM gold.category_daily_summary
-ORDER BY total_views DESC
-LIMIT 10;
+SELECT region, COUNT(*) FROM silver_videos FOR VERSION AS OF <snapshot_id> GROUP BY region;
 ```
 
-For multi-country data:
+## 6. Destroy
 
-```sql
-SELECT DISTINCT region
-FROM gold.category_daily_summary
-ORDER BY region;
-```
+**Actions → Destroy → Run workflow**, type `DESTROY`, approve. The job fails if a bucket, a Redshift workgroup or a VPC endpoint is left. The bootstrap stack stays for next time. To remove that too, delete the CloudFormation stack and then the state bucket.
 
-## 15. dbt validation
+## Cost limits
+
+- Redshift: at most 16 RPU-hours a day (`redshift_daily_rpu_hours`); after that it refuses queries until the next day.
+- Glue: two workers, 30 minutes at most, one retry. Step Functions: two hours at most. dbt: 15 minutes at most.
+- Budget: e-mails at 50% and 80% of the monthly amount, and when the forecast passes 100%.
+- The four interface endpoints and QuickSight cost money even when nothing runs, so destroy the stack when you finish.
+
+## Deploy from your own machine instead
+
+The state bucket from step 1 is still needed. Use Linux or WSL.
 
 ```bash
-cd dbt_project
-python3 -m pip install -r ../requirements-dbt.txt
-export DBT_PROFILES_DIR=$(pwd)
-export REDSHIFT_HOST="$(cd ../terraform && terraform output -raw redshift_workgroup_endpoint)"
-export REDSHIFT_USER='lakehouse_admin'
-export REDSHIFT_PASSWORD="$TF_VAR_redshift_admin_password"
-dbt deps
-dbt seed --profiles-dir .
-dbt run --profiles-dir .
-dbt test --profiles-dir .
-```
-
-The dbt layer checks nullability, category referential integrity, non-negative metrics, uniqueness at `(category_id, trending_date, region)`, and two business rules: likes must not exceed views, and dislikes must not exceed views.
-
-## 16. Athena detail path
-
-After the first successful crawler run:
-
-```bash
-aws glue get-tables --database-name youtube_lakehouse
-```
-
-The crawler is expected to create a Silver table named `youtube`. Run the saved query from Athena workgroup `youtube-lakehouse-detail`.
-
-The detail path intentionally reads Silver. Redshift remains the tested business-ready aggregate layer.
-
-## 17. QuickSight
-
-The Terraform stack creates:
-
-- QuickSight VPC connection
-- Redshift data source
-- `Category Daily Performance` dataset
-
-In QuickSight, create an analysis using the dataset. A useful first page is:
-
-- bar: `category_name` vs `total_views`
-- line: `trending_date` vs `total_views`
-- filter: `region`
-
-Publish the analysis as a dashboard.
-
-## 18. Production hardening that this portfolio version demonstrates
-
-### Data quality
-
-Validation happens before Gold. Required fields are gated, numeric/date parsing is explicit, negative metrics are rejected, unknown regions are quarantined, and duplicates are retained as diagnostic quarantine records.
-
-### Security
-
-- S3 encryption at rest.
-- S3 public access blocked.
-- S3 bucket policy denies insecure transport.
-- Redshift Serverless is private.
-- Glue runtime credentials come from Secrets Manager.
-- Glue runtime role does not have AdministratorAccess.
-- Service roles are separated by function.
-
-### Reliability
-
-- Step Functions owns orchestration/retries/branching.
-- Glue jobs have bounded retries and execution concurrency.
-- Event-driven S3 trigger is supplemented by a daily backstop.
-- SNS alerts are sent on DQ or orchestration failure.
-
-### Scalability
-
-- Bronze validation is partition-parallel.
-- Gold aggregation is native Spark.
-- Parquet is partitioned by region and date.
-- The driver does not collect the full dataset.
-
-### Testing
-
-- Python unit tests for functional logic.
-- API behavior tests with a mocked transport boundary.
-- dbt warehouse-level tests for the real Redshift output.
-- CI runs the test/validation suites on pull requests.
-
-## 19. Terraform state
-
-For a solo portfolio demo, local state keeps the deployment easy. For a shared production environment, use an encrypted S3 backend with locking and restricted state-bucket access. Terraform state can contain sensitive values, so it must be protected like credentials.
-
-## 20. Teardown
-
-Before destroy:
-
-```bash
-BUCKET=$(cd terraform && terraform output -raw lakehouse_bucket_name)
-aws s3 rm "s3://${BUCKET}" --recursive
+python3 -m pip install uv && bash scripts/build_dbt_bundle.sh
 cd terraform
+cp terraform.tfvars.example terraform.tfvars      # fill in alert_email
+terraform init -backend-config="bucket=youtube-lakehouse-tfstate-<account id>"
+terraform plan -out=tfplan
+terraform apply tfplan
+python3 ../scripts/e2e_check.py --bucket "$(terraform output -raw lakehouse_bucket_name)"   # needs boto3
 terraform destroy
 ```
-
-Confirm no Redshift Serverless workgroup remains:
-
-```bash
-aws redshift-serverless list-workgroups --query 'workgroups[*].workgroupName'
-```
-
-Also check QuickSight separately; its account subscription is not equivalent to a Terraform resource destroy.

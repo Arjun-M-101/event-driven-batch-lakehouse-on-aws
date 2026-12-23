@@ -1,0 +1,17 @@
+# Runs in CodeBuild inside the VPC. Nothing is downloaded here.
+version: 0.2
+env:
+  variables:
+    DBT_SEND_ANONYMOUS_USAGE_STATS: "false"
+    PYTHONUNBUFFERED: "1"
+phases:
+  build:
+    commands:
+      - cd "$CODEBUILD_SRC_DIR"
+      - chmod +x python/bin/python3.11
+      - cd dbt_project
+      # Seed, models and tests in dependency order. If a staging test fails, the
+      # mart is not rebuilt, so the last good mart stays in place.
+      - ../python/bin/python3.11 -m dbt.cli.main build --profiles-dir .
+      - ../python/bin/python3.11 -m dbt.cli.main docs generate --static --profiles-dir .
+      - aws s3 cp target/static_index.html "$DOCS_URI/index.html" --content-type text/html --no-progress

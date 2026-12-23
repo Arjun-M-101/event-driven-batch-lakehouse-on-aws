@@ -1,0 +1,57 @@
+name: Destroy
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Type DESTROY to delete the whole stack and its data
+        required: true
+
+concurrency:
+  group: aws
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: ap-south-1
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  TF_VAR_alert_email: ${{ secrets.ALERT_EMAIL }}
+  TF_VAR_quicksight_user_arn: ${{ secrets.QUICKSIGHT_USER_ARN }}
+
+jobs:
+  destroy:
+    name: Destroy
+    if: inputs.confirm == 'DESTROY' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment: aws
+    steps:
+      - uses: actions/checkout@v6
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/youtube-lakehouse-ci-deploy
+          role-duration-seconds: 5400
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "~1.17.0"
+          terraform_wrapper: false
+      - name: terraform destroy
+        working-directory: terraform
+        run: |
+          terraform init -backend-config="bucket=youtube-lakehouse-tfstate-${{ secrets.AWS_ACCOUNT_ID }}"
+          terraform destroy -no-color -auto-approve
+      - name: Check that nothing is left
+        run: |
+          LEFT=$(cd terraform && terraform state list | wc -l)
+          BUCKETS=$(aws s3api list-buckets --query "Buckets[?starts_with(Name,'youtube-lakehouse-') && !contains(Name,'tfstate')].Name" --output text)
+          WORKGROUPS=$(aws redshift-serverless list-workgroups --query "workgroups[?starts_with(workgroupName,'youtube-lakehouse')].workgroupName" --output text)
+          ENDPOINTS=$(aws ec2 describe-vpc-endpoints --filters Name=tag:Project,Values=youtube-lakehouse --query "VpcEndpoints[?State!='deleted'].VpcEndpointId" --output text)
+          { echo "## Left in AWS"; echo "- Terraform resources: $LEFT"; echo "- Buckets: ${BUCKETS:-none}"
+            echo "- Redshift workgroups: ${WORKGROUPS:-none}"; echo "- VPC endpoints: ${ENDPOINTS:-none}"; echo
+            echo "The bootstrap stack stays (state bucket, sign-in roles, budget). It costs almost nothing."; } | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$LEFT" = 0 ] && [ -z "$BUCKETS$WORKGROUPS$ENDPOINTS" ]

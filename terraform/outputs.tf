@@ -18,10 +18,6 @@ output "glue_job_silver_to_gold_name" {
   value = aws_glue_job.silver_to_gold.name
 }
 
-output "silver_crawler_name" {
-  value = aws_glue_crawler.silver_crawler.name
-}
-
 output "redshift_workgroup_name" {
   value = aws_redshiftserverless_workgroup.lakehouse.workgroup_name
 }
@@ -39,7 +35,7 @@ output "athena_detail_workgroup_name" {
 }
 
 output "quicksight_dataset_id" {
-  value = aws_quicksight_data_set.category_daily_performance.data_set_id
+  value = one(aws_quicksight_data_set.category_daily_performance[*].data_set_id)
 }
 
 output "trigger_upload_command" {
@@ -51,7 +47,7 @@ output "bronze_path" {
 }
 
 output "silver_path" {
-  value = "s3://${aws_s3_bucket.lakehouse.bucket}/silver/youtube/"
+  value = "s3://${aws_s3_bucket.lakehouse.bucket}/silver/videos/"
 }
 
 output "gold_path" {
@@ -60,4 +56,16 @@ output "gold_path" {
 
 output "quarantine_path" {
   value = "s3://${aws_s3_bucket.lakehouse.bucket}/quarantine/youtube/"
+}
+
+output "dim_video_path" {
+  value = "s3://${aws_s3_bucket.lakehouse.bucket}/gold/dim_video/"
+}
+
+output "dbt_project_name" {
+  value = aws_codebuild_project.dbt.name
+}
+
+output "dbt_docs_download_command" {
+  value = "aws s3 cp s3://${aws_s3_bucket.lakehouse.bucket}/dbt-docs/index.html dbt-docs.html"
 }

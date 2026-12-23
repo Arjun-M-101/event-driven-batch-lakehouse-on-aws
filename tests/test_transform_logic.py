@@ -5,15 +5,18 @@ from transform_logic import (
     REQUIRED_FIELDS,
     DUPLICATE_ROW,
     ValidationResult,
+    advance_watermarks,
     build_category_daily_summary,
     data_quality_report,
     dedupe_silver_rows,
     dedupe_silver_rows_with_rejections,
     extract_region_from_filename,
+    file_quality,
     parse_bool_safe,
     parse_int_safe,
     parse_publish_time,
     parse_trending_date,
+    parse_watermarks,
     validate_and_clean_row,
 )
 
@@ -234,6 +237,12 @@ def test_bad_numeric_field():
     assert result.reason == "INVALID_NUMERIC_FIELD"
 
 
+def test_excel_error_instead_of_video_id_is_rejected():
+    for broken in ("#NAME?", " #VALUE! "):
+        assert validate_and_clean_row({**GOOD_ROW, "video_id": broken}, "IN").reason == "INVALID_VIDEO_ID"
+    assert validate_and_clean_row({**GOOD_ROW, "video_id": "-abc_DEF123"}, "IN").valid
+
+
 def test_fractional_numeric_field_rejected():
     result = validate_and_clean_row(dict(GOOD_ROW, likes="4.2"), "US")
     assert result.reason == "INVALID_NUMERIC_FIELD"
@@ -260,13 +269,15 @@ def test_unknown_region_rejected():
     assert result.reason == "UNKNOWN_REGION"
 
 
-def test_dedupe_keeps_first():
+def test_dedupe_keeps_highest_counts_in_any_order():
     rows = [
         {"video_id":"a", "trending_date":"2017-11-14", "region":"US", "views":100},
         {"video_id":"a", "trending_date":"2017-11-14", "region":"US", "views":999},
     ]
-    out = dedupe_silver_rows(rows)
-    assert len(out) == 1 and out[0]["views"] == 100
+    for ordered in (rows, rows[::-1]):
+        accepted, rejected = dedupe_silver_rows_with_rejections(ordered)
+        assert [row["views"] for row in accepted] == [999]
+        assert [row["views"] for row in rejected] == [100]
 
 
 def test_dedupe_separates_dates():
@@ -355,3 +366,19 @@ def test_dq_report_counts_duplicates_separately():
 def test_dq_report_empty_dataset_fails():
     report = data_quality_report(0, 0, [], 0, 0.95)
     assert report["pass"] is False
+
+
+def test_file_quality_flags_the_bad_file_only():
+    report = file_quality({"s3://b/bronze/youtube/USvideos.csv": 200, "INvideos.csv": 10}, {"INvideos.csv": 5})
+    assert [(item["file"], item["pass"]) for item in report] == [("INvideos.csv", False), ("USvideos.csv", True)]
+
+
+def test_watermarks_ignore_the_old_single_date_format():
+    assert parse_watermarks({"last_trending_date": "2018-06-14"}) == {}
+    assert parse_watermarks({"watermarks": {"US": "2018-06-14"}}) == {"US": "2018-06-14"}
+
+
+def test_watermarks_move_per_region_and_never_backwards():
+    current = {"US": "2018-06-14", "GB": "2018-06-14"}
+    assert advance_watermarks(current, {"US": "2018-01-01", "IN": "2018-06-10"}) == {
+        "US": "2018-06-14", "GB": "2018-06-14", "IN": "2018-06-10"}

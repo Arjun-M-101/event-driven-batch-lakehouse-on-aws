@@ -1,7 +1,7 @@
-# Private networking for Redshift Serverless and the VPC-connected Glue ETL job.
-# There is intentionally no NAT Gateway: S3 is reachable through a free gateway
-# endpoint, and the Glue runtime can reach Secrets Manager/Logs/STS through
-# interface endpoints.
+# Private networking for Redshift Serverless, the Glue load job and the dbt build.
+# There is no internet gateway and no NAT gateway: S3 is reached through a free
+# gateway endpoint, and Secrets Manager, Logs, STS and Glue through interface
+# endpoints. Nothing in this VPC can be reached from the internet.
 
 data "aws_availability_zones" "available" {
   state = "available"
@@ -67,20 +67,6 @@ resource "aws_vpc_endpoint" "s3" {
   route_table_ids   = [aws_route_table.lakehouse.id]
 }
 
-resource "aws_internet_gateway" "lakehouse" {
-  vpc_id = aws_vpc.lakehouse.id
-
-  tags = {
-    Name = "${var.project_name}-igw"
-  }
-}
-
-resource "aws_route" "internet_access" {
-  route_table_id         = aws_route_table.lakehouse.id
-  destination_cidr_block = "0.0.0.0/0"
-  gateway_id             = aws_internet_gateway.lakehouse.id
-}
-
 resource "aws_security_group" "glue_endpoints" {
   name_prefix = "${var.project_name}-endpoints-"
   description = "Interface endpoints for the lakehouse VPC"
@@ -106,7 +92,7 @@ resource "aws_security_group" "glue_endpoints" {
 
 resource "aws_security_group" "glue_components" {
   name_prefix = "${var.project_name}-glue-"
-  description = "Security group for the VPC-connected Glue ETL job"
+  description = "Glue load job, dbt build and QuickSight"
   vpc_id      = aws_vpc.lakehouse.id
 
   ingress {
@@ -133,19 +119,11 @@ resource "aws_security_group" "redshift_access" {
   vpc_id      = aws_vpc.lakehouse.id
 
   ingress {
-    description     = "JDBC from the Glue job security group"
+    description     = "Glue load job, dbt build and QuickSight"
     from_port       = 5439
     to_port         = 5439
     protocol        = "tcp"
     security_groups = [aws_security_group.glue_components.id]
-  }
-
-  ingress {
-    description = "Guarded local dbt access - CIDR supplied per run, never committed"
-    from_port   = 5439
-    to_port     = 5439
-    protocol    = "tcp"
-    cidr_blocks = [var.dbt_local_access_cidr]
   }
 
   egress {
