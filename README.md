@@ -10,15 +10,27 @@
 
 ## 🏗️ Architecture
 
-> **Version status.** The code on this branch is the December 2026 upgrade: Silver on Iceberg, SCD Type 2 history, dbt as a private pipeline step, cost limits and one-click deployment. It is tested locally on Spark and Iceberg with the full US and India files. The diagrams and screenshots below are still from the earlier deployed version and will be replaced after the next AWS run.
+> **Version status.** This is version 5 (December 2026). It was deployed to AWS with GitHub Actions on 23 December 2026, passed all 10 live checks, loaded the full US and India files with the same numbers as the local test, and was then destroyed. Version 5.1 followed on 24 December 2026: the same results in about a quarter of the time ([Performance](#-performance)), 11 live checks passed. The evidence is in [Screenshots](#-screenshots).
 
-![AWS architecture diagram](screenshots/AWS_Architecture_Diagram-Dark.png)
+![Architecture, December 2026](screenshots/AWS_Architecture_Diagram-Default.png)
 
-<p align="justify"><em>Architecture diagram extracted with the help of an AI LLM (ChatGPT) from my description of the deployed design, then checked by me against the Terraform code. If the picture and the code ever differ, the code in <code>terraform/</code> and <code>step_functions/</code> is the source of truth.</em></p>
+Dark version: [screenshots/AWS_Architecture_Diagram-Dark.png](screenshots/AWS_Architecture_Diagram-Dark.png). Both diagrams were made with an AI tool (Claude) from the Terraform code, with AWS Architecture Icons.
 
-**Batch pipeline flowchart** (drawn by me in draw.io): steps 1 to 10, from the S3 upload to the dashboard; a bad file ends in an SNS alert and `PipelineFailed`.
+![Flow, steps 1 to 9](screenshots/AWS_Event-Driven_Batch_Pipeline_Flowchart.png)
 
-![Event-driven batch pipeline flowchart](screenshots/AWS_Event-Driven_Batch_Pipeline_Flowchart.png)
+
+<details>
+<summary>Diagrams of the first version (August to October 2026)</summary>
+
+These show the earlier design, with a Glue crawler and with dbt started by hand.
+
+![AWS architecture diagram, first version](screenshots/AWS_Architecture_Diagram-Default-first-version.png)
+
+<p align="justify"><em>Architecture diagram extracted with the help of an AI LLM (ChatGPT) from my description of the deployed design, then checked by me against the Terraform code.</em></p>
+
+![Batch pipeline flowchart, first version (drawn by me in draw.io)](screenshots/AWS_Event-Driven_Batch_Pipeline_Flowchart-first-version.png)
+
+</details>
 
 <p align="justify">A daily <strong>EventBridge Scheduler</strong> run also fires the same state machine with an empty <code>triggeredKey</code>, so Bronze → Silver reprocesses every file under <code>bronze/youtube/</code> as a backstop even if no new file lands that day. Each file is judged on its own, so one bad file cannot hide behind good ones.</p>
 
@@ -30,10 +42,10 @@
 |---|---|---|
 | **S3** | `s3.tf` | Bronze/Silver/Gold/Quarantine/DQ-reports/Control data lake, versioned, encrypted, public access blocked |
 | **Lambda** | `lambda.tf` | Thin S3-event trigger - starts Step Functions, does no data processing |
-| **Step Functions** | `step_functions.tf`, `step_functions/state_machine.json` | Orchestration: Glue → quality gate → Glue → dbt, retries, two-hour limit, failure e-mail |
+| **Step Functions** | `step_functions.tf`, `step_functions/state_machine.json` | Orchestration: Glue → quality gate → Redshift `COPY` → dbt, one retry, two-hour limit, failure e-mail |
 | **Glue (Spark ETL)** | `glue.tf` - `bronze-to-silver`, `silver-to-gold` jobs (Glue 5.1, G.1X workers) | Validate, deduplicate, aggregate, and keep the SCD Type 2 video history. Optional incremental mode with one watermark per region |
-| **Glue Data Catalog + Apache Iceberg** | `glue.tf`, `src/lakehouse_tables.py` | Three Iceberg tables: `silver_videos`, `gold_category_daily_summary`, `gold_dim_video`. The jobs create and update them, so there is no crawler |
-| **Redshift Serverless** | `redshift.tf` - private, 3 AZs | Gold warehouse. Loaded through a stage table in one transaction. A daily RPU-hour limit stops runaway cost |
+| **Glue Data Catalog + Apache Iceberg** | `glue.tf`, `src/lakehouse_tables.py` | Three Iceberg tables: `silver_videos`, `gold_category_daily_summary`, `gold_dim_video`. The job creates and updates them, so there is no crawler |
+| **Redshift Serverless** | `redshift.tf` - private, 3 AZs | Gold warehouse. Loads one Parquet file with `COPY` through a stage table, in one transaction, started through its Data API. A daily RPU-hour limit stops runaway cost |
 | **Athena** | `athena.tf` - `youtube-lakehouse-detail` workgroup, 5 saved queries | Per-video detail, title history, point-in-time join, Iceberg snapshots |
 | **QuickSight** | `quicksight.tf` - VPC connection, Redshift data source, `category-daily-performance` dataset | BI dashboard on Gold |
 | **SNS** | `sns.tf` | Pipeline/DQ failure alerts |
@@ -50,8 +62,9 @@ event-driven-batch-lakehouse-on-aws/
 │
 ├── src/
 │   ├── glue_jobs/
-│   │   ├── bronze_to_silver.py     # Validate, clean, dedupe, DQ report, quarantine
-│   │   └── silver_to_gold.py       # Aggregate + load into Redshift (JDBC)
+│   │   ├── lakehouse_etl.py        # The one Glue job: runs the two parts below in one Spark session
+│   │   ├── bronze_to_silver.py     # Part 1: validate, clean, dedupe, DQ report, quarantine
+│   │   └── silver_to_gold.py       # Part 2: aggregate, video history, one Gold file for Redshift
 │   ├── lambda/
 │   │   └── trigger_pipeline.py     # Thin S3-event → Step Functions starter
 │   ├── transform_logic.py          # Pure, unit-testable validation/aggregation logic
@@ -71,6 +84,7 @@ event-driven-batch-lakehouse-on-aws/
 │
 ├── scripts/
 │   ├── build_dbt_bundle.sh         # Packs Python + dbt + this project so dbt runs without internet
+│   ├── create_dashboard.py         # QuickSight dashboard as code (create, update, delete)
 │   └── e2e_check.py                # Live check: upload → gate → Iceberg → SCD2 → Redshift → dbt mart
 │
 ├── bootstrap/
@@ -94,7 +108,7 @@ event-driven-batch-lakehouse-on-aws/
 │   ├── ARCHITECTURE.md
 │   └── PRODUCTION_DEPLOYMENT.md
 │
-├── screenshots/                    # Dashboard + pipeline proof (see below)
+├── screenshots/                    # 2026-12/ = version 5 on AWS; the other files are the first version
 ├── .github/workflows/              # ci.yml, deploy.yml, destroy.yml
 ├── requirements.txt / requirements-spark.txt / requirements-dbt.txt
 └── LICENSE                         # All rights reserved (view and evaluate only)
@@ -180,17 +194,18 @@ aws s3 cp sample_data/INvideos.csv s3://<bucket>/bronze/youtube/
 
 ### 6. Build the QuickSight dashboard
 
-<p align="justify">Terraform makes the VPC connection, data source and dataset. The visuals are built by hand. In the <code>Category Daily Performance</code> dataset choose <strong>Create analysis</strong>, then add this calculated field and use it wherever categories are compared:</p>
+<p align="justify">Terraform makes the VPC connection, data source and dataset. A script makes the dashboard on top, so the visuals are code too:</p>
 
-```
-engagement_rate = (sum({total_likes}) + sum({total_comments})) / sum({total_views})
+```bash
+python3 scripts/create_dashboard.py --user <your QuickSight user name>    # run it again to update
+python3 scripts/create_dashboard.py --delete                              # before Destroy
 ```
 
-<p align="justify"><code>avg_engagement_ratio</code> is a different number: the mean of the per-video ratios. Averaging it again across days gives every day the same weight, whether it had 1 video or 90. For Entertainment in India the two give 2.7% and 1.8%.</p>
+<p align="justify">The dashboard compares categories with <code>engagement_rate = (sum(likes) + sum(comments)) / sum(views)</code>. <code>avg_engagement_ratio</code> is a different number: the mean of the per-video ratios. Averaging it again across days gives every day the same weight, whether it had 1 video or 90. For Entertainment in India the two give 2.7% and 1.8%.</p>
 
 ### 7. Destroy
 
-<p align="justify">Take the screenshots, then run <strong>Actions → Destroy</strong> and type <code>DESTROY</code>.</p>
+<p align="justify">Delete the dashboard with the command above, then run <strong>Actions → Destroy</strong> and type <code>DESTROY</code>. If you subscribed to QuickSight only for this, cancel it in the QuickSight console.</p>
 
 ## 🔄 Data Flow
 
@@ -207,16 +222,16 @@ engagement_rate = (sum({total_likes}) + sum({total_comments})) / sum({total_view
 - A **data-quality report** (`total_bronze_rows`, `validity_rate`, `duplicate_rate`, `reasons` breakdown, and the validity of each file under `files`) is written to S3 and read back by Step Functions to decide whether to continue.
 - **Silver is written only when the report passes.** A blocked file leaves Silver as it was, so none of its rows can reach Gold on a later run.
 - Category names are enriched via a live YouTube Data API v3 call, with the last-known-good reference JSON in S3 as a fallback if the API call fails.
-- Output is the Iceberg table `silver_videos`, partitioned by `region`/`trending_date`. A run replaces only the partitions in its file, **in one atomic commit**: a reader sees the old rows or the new rows, never half of them.
+- Output is the Iceberg table `silver_videos`, partitioned by region and month. A run replaces only the days in its file, **in one atomic commit**: a reader sees the old rows or the new rows, never half of them.
 
 ### Gold (analytics-ready) - `silver_to_gold.py`
 - Every run re-reads the **entire** Silver dataset (all regions, all history so far) and does a full distributed `groupBy(category_id, trending_date, region)` aggregation - `video_count`, `total_views`, `total_likes`, `total_dislikes`, `total_comments`, `avg_views_per_video`, `avg_engagement_ratio`.
 - Category names are joined in **after** aggregation (joining before it would get silently dropped by the groupBy - it's neither a grouping key nor an aggregate).
 - Unknown category IDs are labeled explicitly (`Unknown (24)`) rather than dropped.
-- Written to the Iceberg table `gold_category_daily_summary` and loaded into Redshift via JDBC through a stage table. The swap into the live table is a `DELETE` + `INSERT` in one transaction, so a failure leaves the previous data in place. This is a **full refresh** by default, which keeps re-runs from double-counting.
+- Written to the Iceberg table `gold_category_daily_summary` and exported as one Parquet file. Redshift loads it with `COPY` into a stage table and swaps it into the live table (`redshift/load_gold.sql`), all in one transaction, so a failure leaves the previous data in place. This is a **full refresh** by default, which keeps re-runs from double-counting.
 - **Incremental mode (opt-in, off by default):** setting the Terraform variable `gold_incremental_mode = true` switches this job to watermark-based processing instead - it reads only Silver rows newer than **that region's** watermark in `s3://<bucket>/control/gold_watermark.json`, replaces just those region/date partitions in the Iceberg table, and `MERGE`s into Redshift. The watermark advances only after a successful write, so a retry repeats the same work without adding rows. **Limit:** a corrected file for dates already loaded is not picked up in this mode; run a full refresh for that.
 - **Video history (SCD Type 2):** `gold_dim_video` keeps one row per version of a video's title, channel and category, with `effective_from`, `effective_to` and `is_current`. The versions are worked out from Silver and applied with one Iceberg `MERGE`, which closes the old version, adds the new one and removes a version that a corrected file has made untrue. Running it again changes nothing. In the US and India files 411 videos changed at least once, 428 changes in total.
-- Iceberg snapshots older than seven days are expired at the end of each run, always keeping the last five.
+- Iceberg snapshots older than seven days are expired by the daily run, always keeping the last five.
 
 ### Serving
 - **Redshift Serverless** (private VPC, no internet gateway) holds `gold.category_daily_summary` and the dbt mart.
@@ -263,7 +278,7 @@ engagement_rate = (sum({total_likes}) + sum({total_comments})) / sum({total_view
 
 ```
 
-<p align="justify"><code>rejected_validation_rows</code> was <strong>zero</strong> - every row in the file was structurally valid. The entire shortfall was 4,894 exact duplicate rows (13.1% of the file), a known characteristic of the India export in this Kaggle dataset. The original DQ formula scored duplicate rows the same as genuinely corrupt data, so a file that was 100% structurally valid still failed the gate purely because it had a naturally higher duplicate rate than US/GB. <strong>Fix:</strong> Changed <code>data_quality_report()</code> in <code>transform_logic.py</code> to compute <code>pass</code> from a <code>validity_rate</code> - <code>(clean_rows + duplicate_rows) / total_rows</code> - instead of <code>clean_rows / total_rows</code>. Duplicates are still fully quarantined out of Silver (dedup behavior didn't change); they're just no longer scored as if they were data corruption when deciding whether the file is trustworthy. <code>duplicate_rate</code> is still reported separately for visibility. All 83 existing unit tests still passed unmodified, and re-running the numbers above through the new formula gives <code>validity_rate = 1.0</code> - correctly reflecting that the file was clean. Re-uploaded the same <code>INvideos.csv</code>; it went straight through to <code>PipelineSucceeded</code>.</p>
+<p align="justify"><code>rejected_validation_rows</code> was <strong>zero</strong> - every row in the file was structurally valid. The entire shortfall was 4,894 repeated rows (same video, day and country; 13.1% of the file), a known characteristic of the India export in this Kaggle dataset. The original DQ formula scored duplicate rows the same as genuinely corrupt data, so a file that was 100% structurally valid still failed the gate purely because it had a naturally higher duplicate rate than US/GB. <strong>Fix:</strong> Changed <code>data_quality_report()</code> in <code>transform_logic.py</code> to compute <code>pass</code> from a <code>validity_rate</code> - <code>(clean_rows + duplicate_rows) / total_rows</code> - instead of <code>clean_rows / total_rows</code>. Duplicates are still fully quarantined out of Silver (dedup behavior didn't change); they're just no longer scored as if they were data corruption when deciding whether the file is trustworthy. <code>duplicate_rate</code> is still reported separately for visibility. The existing unit tests still passed unmodified, and re-running the numbers above through the new formula gives <code>validity_rate = 1.0</code> - correctly reflecting that the file was clean. Re-uploaded the same <code>INvideos.csv</code>; it went straight through to <code>PipelineSucceeded</code>.</p>
 
 ### 8. dbt seed connection timeout on a redeploy - `publicly_accessible = false` blocking the only network path in
 <p align="justify"><strong>Symptom:</strong> <code>dbt seed</code> ran for ~4 minutes then failed with <code>Database Error ('connection time out', TimeoutError(110, 'Connection timed out'))</code>, on a redeploy where the exact same command had connected fine before. <strong>Diagnosis:</strong> Misleading first signal: the <code>redshift-data execute-statement</code> checks from Step 8 had worked fine moments earlier, which looked like proof the workgroup was reachable. It wasn't a useful signal either way - the Data API goes over the AWS control plane, not a direct network path, so it doesn't care about <code>publicly_accessible</code> at all. dbt, running from outside the VPC, connects over the real network path, and <code>redshift.tf</code> has <code>publicly_accessible = false</code> permanently baked in as the QuickSight-safe setting (Problem #5). The root cause was step ordering: this redeploy had run Step 10 (QuickSight) before Steps 8-9 (data + dbt), so the workgroup had been sitting at <code>false</code> the entire time dbt was trying to reach it. <strong>Fix:</strong> Two changes, not a one-off toggle:</p>
@@ -305,13 +320,13 @@ resource "aws_vpc_endpoint" "glue" {
 <p align="justify">With <code>private_dns_enabled = true</code>, the same <code>glue.&lt;region&gt;.amazonaws.com</code> hostname the job already calls now resolves privately inside the VPC - no code or job-argument change needed anywhere. <strong>Takeaway:</strong> attaching a Glue job to a VPC connection (for Redshift, in this case) silently changes the network path for <em>every</em> AWS API call that job's own code makes, not just the JDBC traffic the connection was added for. Any new AWS SDK call added later - Iceberg's Glue Catalog client here - needs its own private network path (interface endpoint or NAT) even if unrelated services were already working fine.</p>
 
 ### 13. Design review: five gaps that no failed run had shown me
-<p align="justify">A review of the code in December 2026, after the pipeline was already working, found five gaps. The new tests in <code>tests/test_glue_jobs_spark.py</code> fail on the old code and pass on the new code. <strong>Status:</strong> tested locally on Spark, including the full US and India files; the AWS redeploy is pending.</p>
+<p align="justify">A review of the code in December 2026, after the pipeline was already working, found five gaps. The new tests in <code>tests/test_glue_jobs_spark.py</code> fail on the old code and pass on the new code. They were tested on Spark with the full US and India files, and then on AWS on 23 December 2026.</p>
 
 | Gap | Fix |
 |---|---|
 | Silver was written before the quality gate decided, so a blocked file's rows could reach Gold on the next good run | Silver is written only when the gate passes |
 | One incremental watermark for all regions: after US, an India file with the same dates was skipped | One watermark per region |
-| An incremental retry appended the same Gold rows to S3 again | Only the affected region/date partitions are replaced |
+| An incremental retry appended the same Gold rows to S3 again | Only the affected days are replaced |
 | Among duplicates with different numbers (631 rows in the India file) an arbitrary one was kept | The highest counts win, so every run gives the same totals |
 | The daily backstop pointed at the bucket root instead of the Bronze folder | It reads `bronze/youtube/*.csv` and judges each file separately |
 
@@ -320,16 +335,59 @@ resource "aws_vpc_endpoint" "glue" {
 ### 14. Testing the upgrade on the real files found two more problems
 <p align="justify"><strong>Hundreds of videos sharing one ID.</strong> The new SCD Type 2 table showed one Indian "video" with 91 versions. Its ID was <code>#NAME?</code>. An ID that starts with <code>-</code> or <code>=</code> had been read by Excel as a formula before the dataset was published, so 518 rows with 216 different titles had lost their ID, and deduplication was merging them. Those rows now go to quarantine as <code>INVALID_VIDEO_ID</code>; the file still passes the gate with 98.6% valid rows. <strong>Out of memory.</strong> The first Iceberg write of Gold failed with <code>OutOfMemoryError</code> on a small heap: Iceberg's default "fanout" writer keeps one Parquet file open per partition, and there are 410 region/date partitions. The tables now turn fanout off, so Spark sorts the rows and keeps one file open per task. <strong>Takeaway:</strong> small made-up test files passed in both cases. Only the full real files showed the problems.</p>
 
+### 15. Deploying the upgrade on AWS found four problems that local tests could not
+| What happened | Cause | Fix |
+|---|---|---|
+| The first deployment made everything except the QuickSight resources | The stored user ARN belonged to an earlier QuickSight subscription | Updated the secret. The second plan was 4 to add, 1 to change, 0 to destroy |
+| The second plan stopped with access errors | The read-only plan role could not read a Glue connection, QuickSight or a Redshift statement; AWS's <code>ReadOnlyAccess</code> does not cover them | Added those read actions to the plan role |
+| A changed dashboard still showed the old version | QuickSight saves an update as a draft | The script now publishes the version it made |
+| Destroy stopped at the Athena workgroup | A workgroup that has been used keeps its query history and is "not empty" | <code>force_destroy</code> on the workgroup. The re-run left 0 resources |
+
+### 16. Making the pipeline faster found three more problems
+| What happened | Cause | Fix |
+|---|---|---|
+| The first deployment after a destroy failed at QuickSight | QuickSight remembers a deleted VPC connection and its network for some time, and the new network got the old connection ID | The connection ID now contains the random suffix of the deployment |
+| The daily backup run could not have started | It sent an empty file name. Glue drops an empty argument, and the job stops with an argument error | It now says <code>all</code>; a test forbids empty arguments |
+| The Glue job succeeded, but the file for Redshift was missing | Without executors, Glue's default S3 committer (<code>magicv2</code>) never finished its uploads, and Spark reported no error | Small runs use the standard <code>file</code> committer, and the job stops if the file is not in S3 |
+
+## ⚡ Performance
+
+The India file (60 MB, 37,352 rows) took 9 minutes 56 seconds in version 5.0 and takes **2 min 35 s** in version 5.1. Every row count and sum is the same.
+
+![One India run before and after](screenshots/2026-12/perf-before-after.png)
+
+| What took the time | Change |
+|---|---|
+| Two Glue jobs, two machine starts (about 2 minutes each before the first row) | One job; the quality gate sits between its two parts |
+| Driver waits 10 to 75 s for the executor | Below about 1,000 MB the job runs on the driver alone; above that it uses the cluster |
+| Spark loads Redshift over JDBC, about 38 s | One Parquet file and `COPY`: 5 s |
+| 410 files of about 10 KB each in Silver and in Gold | Partitions by month and region: 16 and 6 files |
+| `.sync` notices a finished Glue job 36 to 56 s late | The state machine asks every 5 s |
+| dbt docs and snapshot clean-up in every run | Docs after a deployment, clean-up once a day |
+
+What did not help, and why:
+
+- **More executors or bigger machines.** The Spark part takes about 52 seconds, mostly warm-up: on a warm Spark the same work took about 12 seconds. More machines start no faster.
+- **Adaptive query execution (AQE).** It is already on by default in Spark 3.5. It improves joins and shuffles; there was no slow join here.
+
+One trap on the way: running on the driver alone needs another S3 committer, or the file for Redshift never arrives (problem 16). The live check after the deployment caught it.
+
+| The India run in Step Functions | Every state green |
+|---|---|
+| ![India run, 2 min 35 s](screenshots/2026-12/34-india-run-duration.png) | ![Graph of the India run](screenshots/2026-12/35-india-run-graph.png) |
+
+What is left is mostly start-up: Glue and CodeBuild need 1 min 30 s to hand over their machines. This varies: complete runs that day took between 2 min 35 s and 3 min 17 s. The next step would be to keep something running all the time, which costs money while no file arrives.
+
 ## ✅ Key Takeaways
 
 - Demonstrates the Medallion Architecture (Bronze → Silver → Gold) on **real managed AWS services**, not local emulation.
 - Step Functions owns orchestration, retries, DQ branching, and failure notification - Lambda stays intentionally thin (a single job: wake up the state machine).
-- Distributed Spark throughout - validation via `mapPartitions`, aggregation via native `groupBy`; the full dataset is never collected onto a driver.
+- Distributed Spark throughout - validation as a Spark map, aggregation via native `groupBy`; the full dataset is never collected onto a driver.
 - Schema drift is detected at the file level before row validation runs, and Gold supports an opt-in incremental load path (S3 watermark + Redshift `MERGE`) alongside the full-refresh default.
 - An explicit, tested, and **actually-triggered** data-quality gate with S3-quarantine, not just a checkbox that's always green.
 - Redshift Serverless runs fully private (no public endpoint) with a VPC-connected QuickSight dashboard on top.
 - Silver, Gold and the video history are Apache Iceberg tables: atomic commits, snapshots, time travel in Athena, and an SCD Type 2 `MERGE`.
-- The VPC has no internet gateway and no NAT gateway. Four interface endpoints and an S3 gateway endpoint carry every AWS call.
+- The VPC has no internet gateway and no NAT gateway. Two interface endpoints and an S3 gateway endpoint carry every AWS call. The Glue job runs outside the VPC and needs none.
 - dbt runs inside the VPC as part of the pipeline, from one offline bundle, and enforces grain uniqueness and business rules.
 - Complete CI/CD: tests, plan, manual approval, apply, live end-to-end check and one-click destroy, with no stored AWS key.
 - The Redshift password is generated by Terraform. No credential is ever typed into a file.
@@ -347,9 +405,9 @@ resource "aws_vpc_endpoint" "glue" {
 
 <p align="justify"><strong>Redshift Serverless over provisioned Redshift.</strong> No cluster to size or pause/resume manually, and it scales to (near) zero cost between demo runs - the right trade for a portfolio project that isn't run continuously. A production workload with predictable, heavy concurrent load might do better on provisioned RA3 nodes with reserved pricing.</p>
 
-<p align="justify"><strong>QuickSight over a code-first dashboard.</strong> Chose QuickSight specifically to demonstrate AWS-native BI and VPC-connected access to a private warehouse, versus a Streamlit/Altair dashboard (which is what the earlier local version used). Trade-off: QuickSight analyses aren't cleanly Terraform-managed, so the visual build step is manual and undocumented-as-code - noted explicitly rather than glossed over.</p>
+<p align="justify"><strong>QuickSight over a code-first dashboard.</strong> Chose QuickSight specifically to demonstrate AWS-native BI and VPC-connected access to a private warehouse, versus a Streamlit/Altair dashboard (which is what the earlier local version used). Trade-off: the visuals live in a script that calls the QuickSight API, not in Terraform.</p>
 
-<p align="justify"><strong>Terraform for everything except the QuickSight analysis/dashboard itself.</strong> Data sources, datasets, and the VPC connection are all Terraform-managed; the analysis/visual layer is a one-time manual build, because Terraform's QuickSight analysis support is thin and account-specific (template ARNs, etc.) in a way that doesn't reproduce cleanly across accounts.</p>
+<p align="justify"><strong>Terraform for everything except the dashboard visuals.</strong> The VPC connection, data source and dataset are in Terraform. The visuals are in <code>scripts/create_dashboard.py</code>, because their definition is long, changes often and depends on a QuickSight user that Terraform does not manage.</p>
 
 <p align="justify"><strong>dbt in CodeBuild inside the VPC.</strong> Earlier, a script opened Redshift to one public IP, ran dbt from a laptop and closed it again. Now CodeBuild runs dbt next to Redshift, so the warehouse never has a public address and nobody has to run anything. The VPC has no internet, so Python, dbt and its packages travel in one zip. The cost is a bundle of about 160 MB to build on each deployment.</p>
 
@@ -377,7 +435,7 @@ resource "aws_vpc_endpoint" "glue" {
 - Service icons in the architecture diagram: [AWS Architecture Icons](https://aws.amazon.com/architecture/icons/), which AWS allows customers to use in architecture diagrams.
 - Screenshots: taken by me from my own AWS account, with account IDs, e-mail addresses and ARNs covered.
 
-<p align="justify"><strong>AI use.</strong> AI assistants helped with this project: ChatGPT for local setup help and the architecture diagram, Microsoft Copilot for a deployment walkthrough, Claude for code, the deployment guide, reviews and draft documentation, and Google Gemini for troubleshooting. I deployed and ran every part in my own AWS account, hit and fixed the failures listed above, drew the flowchart myself, and checked the AI output against the code, the AWS documentation and the real error messages.</p>
+<p align="justify"><strong>AI use.</strong> AI assistants helped with this project: ChatGPT for local setup help and the first architecture diagram, Microsoft Copilot for a deployment walkthrough, Claude for code, the deployment guide, reviews and draft documentation, and Google Gemini for troubleshooting. I deployed and ran every part in my own AWS account, hit and fixed the failures listed above, drew the flowchart myself, and checked the AI output against the code, the AWS documentation and the real error messages.</p>
 
 ## License and usage
 
@@ -444,117 +502,157 @@ git diff --cached | grep -iE "AKIA[0-9A-Z]{16}|aws_secret_access_key|secret_stri
 
 ## 📸 Screenshots
 
-<p align="justify">This is the evidence a reviewer actually looks for - a README full of claims is worth far less than proof each piece really ran. Capture these <strong>before</strong> teardown, save into <code>screenshots/</code> with the names below, then they render inline in this file.</p>
+<p align="justify">Version 5 on AWS, 23 December 2026. Account numbers, e-mail addresses and ARNs are covered. The remaining files in <code>screenshots/</code> belong to the first version (August to October 2026).</p>
 
-<p align="justify"><strong>Pipeline evidence (do these first - they prove the orchestration actually works):</strong></p>
+### CI/CD
 
-```
-screenshots/
-├── AWS_Architecture_Diagram-Dark.png              # Complete AWS architecture diagram - dark mode (AI-assisted, checked against Terraform)
-├── AWS_Architecture_Diagram-Default.png           # Complete AWS architecture diagram - light mode (AI-assisted, checked against Terraform)
-├── AWS_Architecture_Diagram-Dark (old).png        # Complete AWS architecture diagram - dark mode (old)
-├── AWS_Architecture_Diagram-Default (old).png     # Complete AWS architecture diagram - light mode (old)
-├── AWS_Event-Driven_Batch_Pipeline_Flowchart.png  # Batch pipeline flowchart, steps 1 to 10 (drawn in draw.io)
-├── stepfunctions-graph-succeeded.png              # graph view of a full green run - the single most important shot
-├── stepfunctions-execution-history.png            # shows the DataQualityGate branch decision
-├── stepfunctions-pipeline-failed-dq-gate.png      # optional - the IN failure, kept as proof of Production Problem #7
-├── dq-report-us-clean-pass.png                    # DQ_REPORT JSON from CloudWatch - clean US run
-├── dq-report-in-duplicate-handling.png            # DQ_REPORT JSON from CloudWatch - India's 13.1% duplicate rate, still passes on validity_rate
-├── s3-bronze-silver-gold-quarantine.png           # bucket showing all four prefixes populated
-├── glue-job-run-success.png                       # a Bronze->Silver or Silver->Gold successful run's metrics
-├── glue-crawler-and-catalog-table.png             # crawler result + resulting Silver table schema
-├── glue-job-silver-to-gold-incremental-merge.png  # CloudWatch logs from a gold_incremental_mode=true run - watermark filter + MERGE
-├── s3-control-watermark-file.png                  # control/gold_watermark.json in S3 after an incremental run
-├── redshift-query-editor-gold-counts.png          # Query Editor v2, SELECT on gold.category_daily_summary
-├── athena-video-detail-query-result.png           # the saved video-detail query, results shown
-├── s3-gold-iceberg-prefix.png                     # gold-iceberg/category_daily_summary/ showing real data/ + metadata/ folders
-├── glue-job-log-iceberg-write.png                 # CloudWatch: "Iceberg table ... updated" line from the new write block
-├── athena-iceberg-table-query.png                 # SELECT * FROM category_daily_summary_iceberg, results shown
-├── athena-iceberg-time-travel.png                 # DESCRIBE HISTORY / $history metadata-table query, proving real snapshots
-├── secrets-manager-secret-names.png               # secret names only, never values
-├── eventbridge-scheduled-rule.png                 # the daily backstop rule
-├── sns-subscription-confirmed.png                 # confirmed email subscription
-├── github-actions-ci-green.png                    # a passing CI run
-├── dbt-tests-passing.png                          # optional - all 27 dbt tests passing
-├── dbt-docs-lineage.png                           # dbt docs lineage graph: source -> staging -> mart
-├── iam-roles-list.png                             # IAM roles filtered on youtube-lakehouse (account ID redacted)
-├── iam-glue-role-batchgetpartition.png            # glue-job-role policy showing glue:BatchGetPartition (Production Problem #9)
-├── lambda-s3-trigger.png                          # trigger_pipeline function with its S3 trigger on bronze/
-├── stepfunctions-definition-retry-dq-gate.png     # state machine definition: Retry block + DataQualityGate Choice state
-├── glue-job-silver-to-gold-details.png            # optional - Glue version, G.1X, 2 workers, VPC connection
-├── redshift-table-sizes.png                       # svv_table_info result: rows and MB for the gold and marts tables
-├── redshift-workgroup-private-config.png          # workgroup youtube-lakehouse-wg: 8/16 RPU, Publicly accessible = Off
-├── vpc-endpoints.png                              # S3 gateway + 4 interface endpoints, no NAT gateway
-├── dashboard-bar-views-by-category.png
-├── dashboard-line-trend-by-region.png
-└── dashboard-pivot-region-category.png
+**Pull request: tests, Terraform and template checks pass**
 
-```
+![Pull request: tests, Terraform and template checks pass](screenshots/2026-12/01-pull-request-checks.png)
 
-### Pipeline orchestration
+**Deploy waits for approval after the plan**
 
-![Step Functions successful run](screenshots/stepfunctions-graph-succeeded.png)
+![Deploy waits for approval after the plan](screenshots/2026-12/02-deploy-waiting-for-approval.png)
 
-<p align="justify"><em>The DQ gate branch, and the actual failure it caught on the India file (Production Problem #7 above):</em></p>
+**Tests, plan, apply and live check succeeded**
 
-![Step Functions execution history](screenshots/stepfunctions-execution-history.png)
-![Step Functions DQ gate failure](screenshots/stepfunctions-pipeline-failed-dq-gate.png)
+![Tests, plan, apply and live check succeeded](screenshots/2026-12/03-deploy-succeeded.png)
 
-<p align="justify"><em>The <code>DQ_REPORT</code> itself, straight from CloudWatch logs - a clean US run next to the India run that actually tripped the gate on its 13.1% duplicate rate, and still correctly passes on <code>validity_rate</code> after the Problem #7 fix:</em></p>
+**Live check: 10 of 10 passed**
 
-![DQ report - clean pass](screenshots/dq-report-us-clean-pass.png)
-![DQ report - duplicate handling](screenshots/dq-report-in-duplicate-handling.png)
+![Live check: 10 of 10 passed](screenshots/2026-12/04-deploy-live-check-summary.png)
 
-### Incremental Gold proof
+**Destroy: nothing left**
 
-<p align="justify"><em>Proof that <code>gold_incremental_mode</code> actually ran the watermark/<code>MERGE</code> path, not just that the code exists - the Glue job log showing the watermark filter and advance, next to the S3 control file it wrote:</em></p>
+![Destroy: nothing left](screenshots/2026-12/33-destroy-nothing-left.png)
 
-![Incremental Gold - watermark filter and advance applied](screenshots/glue-job-silver-to-gold-incremental-merge.png)
-![S3 control - gold watermark file](screenshots/s3-control-watermark-file.png)
+### Pipeline
 
-### Iceberg Gold proof
+**India file: every step green, dbt included**
 
-<p align="justify"><em>Proof the additive Iceberg copy is a real Iceberg table, not just flat Parquet with a new name - the S3 layout showing genuine <code>data/</code> and <code>metadata/</code> folders, the Glue job log confirming the write, and an Athena query returning a snapshot history rather than just rows:</em></p>
+![India file: every step green, dbt included](screenshots/2026-12/06-pipeline-run-india.png)
 
-![S3 - gold-iceberg prefix with data/metadata folders](screenshots/s3-gold-iceberg-prefix.png)
-![Glue job log - Iceberg write confirmed](screenshots/glue-job-log-iceberg-write.png)
-![Athena - Iceberg table query result](screenshots/athena-iceberg-table-query.png)
-![Athena - Iceberg time travel / snapshot history](screenshots/athena-iceberg-time-travel.png)
+**The same run took 9 minutes 56 seconds (version 5.0; see [Performance](#-performance))**
 
-### Security, networking and access proof
+![The same run took 9 minutes 56 seconds](screenshots/2026-12/07-pipeline-run-india-details.png)
 
-<p align="justify"><em>Least-privilege IAM, the network layout that replaces a NAT Gateway, and the private Redshift workgroup. The <code>glue:BatchGetPartition</code> statement is the exact permission missing in Production Problem #9. Account IDs are redacted in every screenshot.</em></p>
+**A bad file: the quality gate stops the run and sends an e-mail**
 
-![IAM - the five project roles](screenshots/iam-roles-list.png)
-![IAM - glue-job-role policy with glue:BatchGetPartition](screenshots/iam-glue-role-batchgetpartition.png)
-![VPC endpoints - S3 gateway plus four interface endpoints](screenshots/vpc-endpoints.png)
-![Redshift Serverless workgroup - private, 8 to 16 RPU](screenshots/redshift-workgroup-private-config.png)
+![A bad file: the quality gate stops the run and sends an e-mail](screenshots/2026-12/08-pipeline-blocked-by-quality-gate.png)
 
-### Orchestration configuration proof
+**Glue output: quality report for India (98.6% valid), 5,230 Gold rows, 428 history changes**
 
-<p align="justify"><em>What actually starts and controls a run: the Lambda's S3 trigger, the Step Functions definition with its retry policy and the data quality gate decision, and the Glue job settings for the VPC-connected Silver to Gold job.</em></p>
+![Glue output: quality report for India (98.6% valid), 5,230 Gold rows, 428 history changes](screenshots/2026-12/09-glue-job-output.png)
 
-![Lambda - S3 trigger on bronze/](screenshots/lambda-s3-trigger.png)
-![Step Functions - Retry block and DataQualityGate](screenshots/stepfunctions-definition-retry-dq-gate.png)
-![Glue - silver_to_gold job details](screenshots/glue-job-silver-to-gold-details.png)
+**Glue 5.1, two G.1X workers**
 
-### Warehouse and dbt proof
+![Glue 5.1, two G.1X workers](screenshots/2026-12/10-glue-job-runs.png)
 
-<p align="justify"><em>Row counts and sizes for the live and mart tables in Redshift, all 27 dbt tests passing against the live warehouse, and the auto-generated dbt documentation lineage graph.</em></p>
+**Lambda with its S3 trigger**
 
-![Redshift - table row counts and sizes](screenshots/redshift-table-sizes.png)
-![dbt - 27 of 27 tests passing](screenshots/dbt-tests-passing.png)
-![dbt docs - lineage graph](screenshots/dbt-docs-lineage.png)
+![Lambda with its S3 trigger](screenshots/2026-12/30-lambda-s3-trigger.png)
 
-### Dashboard
+**Daily backstop schedule**
 
-| Views by category | Trend over time by region |
-|---|---|
-| ![Views by category](screenshots/dashboard-bar-views-by-category.png) | ![Trend by region](screenshots/dashboard-line-trend-by-region.png) |
+![Daily backstop schedule](screenshots/2026-12/31-daily-backstop-schedule.png)
 
-<p align="justify"><strong>Regional breakdown (category × region, with <code>avg_engagement_ratio</code> correctly set to Average aggregation):</strong></p>
+### Iceberg and video history (SCD Type 2)
 
-![Regional breakdown](screenshots/dashboard-pivot-region-category.png)
+**Three Iceberg tables, no crawler**
+
+![Three Iceberg tables, no crawler](screenshots/2026-12/11-glue-catalog-iceberg-tables.png)
+
+**Columns of the history table**
+
+![Columns of the history table](screenshots/2026-12/12-glue-catalog-video-history-schema.png)
+
+**Real title changes with their dates**
+
+![Real title changes with their dates](screenshots/2026-12/13-athena-title-history.png)
+
+**Point-in-time join: views earned under each title**
+
+![Point-in-time join: views earned under each title](screenshots/2026-12/14-athena-title-on-that-day.png)
+
+**One snapshot per load**
+
+![One snapshot per load](screenshots/2026-12/15-athena-table-snapshots.png)
+
+**Time travel: only the US existed after the first load**
+
+![Time travel: only the US existed after the first load](screenshots/2026-12/16-athena-time-travel.png)
+
+### Warehouse, dbt and dashboard
+
+**Gold and the dbt mart in Redshift**
+
+![Gold and the dbt mart in Redshift](screenshots/2026-12/17-redshift-gold-and-mart.png)
+
+**dbt in CodeBuild: 32 of 32 passed (1 seed, 2 models, 29 tests)**
+
+![dbt in CodeBuild: 32 of 32 passed (1 seed, 2 models, 29 tests)](screenshots/2026-12/18-dbt-32-of-32-in-codebuild.png)
+
+**dbt lineage**
+
+![dbt lineage](screenshots/2026-12/19-dbt-lineage.png)
+
+**QuickSight: views and weighted engagement rate**
+
+![QuickSight: views and weighted engagement rate](screenshots/2026-12/20-quicksight-dashboard-top.png)
+
+**QuickSight: videos per day and the detail table**
+
+![QuickSight: videos per day and the detail table](screenshots/2026-12/21-quicksight-dashboard-bottom.png)
+
+### Security, network and cost
+
+**Redshift: not publicly accessible**
+
+![Redshift: not publicly accessible](screenshots/2026-12/23-redshift-private-network.png)
+
+**Version 5.1: the live check after the deployment, 11 of 11**
+
+![Live check of version 5.1](screenshots/2026-12/37-live-check-11-of-11.png)
+
+**Version 5.1: one Glue job. The failed run is problem 16: the job stopped because the file for Redshift was missing**
+
+![Runs of the one Glue job](screenshots/2026-12/36-glue-one-job-runs.png)
+
+**Version 5.1: two interface endpoints. The fourth row is most likely the one Redshift Serverless makes for itself**
+
+![Two interface endpoints](screenshots/2026-12/38-vpc-endpoints-two.png)
+
+**VPC endpoints instead of a NAT gateway (version 5.0; version 5.1 needs only two)**
+
+![VPC endpoints instead of a NAT gateway](screenshots/2026-12/26-vpc-endpoints.png)
+
+**One role per service, two for CI/CD**
+
+![One role per service, two for CI/CD](screenshots/2026-12/27-iam-roles.png)
+
+**Secrets (names only)**
+
+![Secrets (names only)](screenshots/2026-12/28-secrets-names-only.png)
+
+**Folders in the data bucket**
+
+![Folders in the data bucket](screenshots/2026-12/29-s3-folders.png)
+
+**Redshift stops at the daily limit**
+
+![Redshift stops at the daily limit](screenshots/2026-12/24-redshift-daily-limit.png)
+
+**Monthly budget**
+
+![Monthly budget](screenshots/2026-12/25-monthly-budget.png)
+
+**CloudWatch dashboard**
+
+![CloudWatch dashboard](screenshots/2026-12/22-cloudwatch-dashboard.png)
+
+**Confirmed alert subscription**
+
+![Confirmed alert subscription](screenshots/2026-12/32-alert-subscription.png)
 
 ## 🧪 Local Tests
 
@@ -566,11 +664,11 @@ pytest tests/ -v
 
 ```
 
-<p align="justify">99 tests, no AWS account needed. They cover the validation rules, the quality report, deduplication, watermarks, the API client and the trigger. Twelve of them run the two real Glue scripts on Spark 3.5.6 with real Iceberg tables, including the SCD Type 2 <code>MERGE</code>, a failed load, a retry and a corrected file; only S3 (a folder) and Redshift (DuckDB) are replaced. Install <code>requirements-spark.txt</code> to include them.</p>
+<p align="justify">120 tests, no AWS account needed. They cover the validation rules, the quality report, deduplication, watermarks, the API client, the trigger and every path of the state machine. Twenty-one of them cover the Glue job and run the real code on Spark 3.5.6 with real Iceberg tables, including the SCD Type 2 <code>MERGE</code>, a failed load, a retry and a corrected file; only S3 (a folder) and Redshift (DuckDB) are replaced. Install <code>requirements-spark.txt</code> to include them.</p>
 
 ## 🧹 Teardown & Cost Control
 
-<p align="justify">QuickSight access disappears with the stack, so capture the screenshots first. Then run <strong>Actions → Destroy</strong> and type <code>DESTROY</code>. It empties the bucket, deletes everything Terraform made, and fails if a bucket, Redshift workgroup or VPC endpoint is left. The bootstrap stack stays for the next deployment. The QuickSight subscription is separate: cancel it in the QuickSight console if you are done with it.</p>
+<p align="justify">Delete the dashboard first (<code>scripts/create_dashboard.py --delete</code>). Then run <strong>Actions → Destroy</strong> and type <code>DESTROY</code>. It empties the bucket, deletes everything Terraform made, and fails if a bucket, Redshift workgroup or VPC endpoint is left. The bootstrap stack stays for the next deployment. The QuickSight subscription is separate: cancel it in the QuickSight console if you are done with it.</p>
 
 ## 🗣️ Interview Story
 
