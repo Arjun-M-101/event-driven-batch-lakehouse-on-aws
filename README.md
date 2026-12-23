@@ -14,25 +14,12 @@
 
 ![Architecture, December 2026](screenshots/AWS_Architecture_Diagram-Default.png)
 
-Dark version: [screenshots/AWS_Architecture_Diagram-Dark.png](screenshots/AWS_Architecture_Diagram-Dark.png). Both diagrams were made with an AI tool (Claude) from the Terraform code, with AWS Architecture Icons.
+Dark version: [screenshots/AWS_Architecture_Diagram-Dark.png](screenshots/AWS_Architecture_Diagram-Dark.png). The flow below uses the same step numbers and follows my draw.io flowchart. Diagrams made with the help of an AI LLM (Claude) from the Terraform code, with AWS Architecture Icons.
 
 ![Flow, steps 1 to 9](screenshots/AWS_Event-Driven_Batch_Pipeline_Flowchart.png)
 
 
-<details>
-<summary>Diagrams of the first version (August to October 2026)</summary>
-
-These show the earlier design, with a Glue crawler and with dbt started by hand.
-
-![AWS architecture diagram, first version](screenshots/AWS_Architecture_Diagram-Default-first-version.png)
-
-<p align="justify"><em>Architecture diagram extracted with the help of an AI LLM (ChatGPT) from my description of the deployed design, then checked by me against the Terraform code.</em></p>
-
-![Batch pipeline flowchart, first version (drawn by me in draw.io)](screenshots/AWS_Event-Driven_Batch_Pipeline_Flowchart-first-version.png)
-
-</details>
-
-<p align="justify">A daily <strong>EventBridge Scheduler</strong> run also fires the same state machine with an empty <code>triggeredKey</code>, so Bronze → Silver reprocesses every file under <code>bronze/youtube/</code> as a backstop even if no new file lands that day. Each file is judged on its own, so one bad file cannot hide behind good ones.</p>
+<p align="justify">A daily <strong>EventBridge Scheduler</strong> run also fires the same state machine with <code>triggeredKey = "all"</code>, so Bronze → Silver reprocesses every file under <code>bronze/youtube/</code> as a backstop even if no new file lands that day. Each file is judged on its own, so one bad file cannot hide behind good ones.</p>
 
 ## ✅ Every AWS service this project actually uses
 
@@ -435,7 +422,7 @@ What is left is mostly start-up: Glue and CodeBuild need 1 min 30 s to hand over
 - Service icons in the architecture diagram: [AWS Architecture Icons](https://aws.amazon.com/architecture/icons/), which AWS allows customers to use in architecture diagrams.
 - Screenshots: taken by me from my own AWS account, with account IDs, e-mail addresses and ARNs covered.
 
-<p align="justify"><strong>AI use.</strong> AI assistants helped with this project: ChatGPT for local setup help and the first architecture diagram, Microsoft Copilot for a deployment walkthrough, Claude for code, the deployment guide, reviews and draft documentation, and Google Gemini for troubleshooting. I deployed and ran every part in my own AWS account, hit and fixed the failures listed above, drew the flowchart myself, and checked the AI output against the code, the AWS documentation and the real error messages.</p>
+<p align="justify"><strong>AI use.</strong> The code, the documentation and the current diagrams were made with the help of an AI assistant (Claude); the first architecture diagram came from ChatGPT, and I drew the first flowchart in draw.io. Every version was run in my own AWS account and checked with unit tests, dbt tests and live runs.</p>
 
 ## License and usage
 
