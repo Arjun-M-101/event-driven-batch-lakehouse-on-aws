@@ -4,6 +4,7 @@ env:
   variables:
     DBT_SEND_ANONYMOUS_USAGE_STATS: "false"
     PYTHONUNBUFFERED: "1"
+    BUILD_DOCS: "false"
 phases:
   build:
     commands:
@@ -13,5 +14,10 @@ phases:
       # Seed, models and tests in dependency order. If a staging test fails, the
       # mart is not rebuilt, so the last good mart stays in place.
       - ../python/bin/python3.11 -m dbt.cli.main build --profiles-dir .
-      - ../python/bin/python3.11 -m dbt.cli.main docs generate --static --profiles-dir .
-      - aws s3 cp target/static_index.html "$DOCS_URI/index.html" --content-type text/html --no-progress
+      # The documentation changes only when the models change, so a deployment
+      # asks for it once (scripts/e2e_check.py). A normal run does not wait for it.
+      - |
+        if [ "$BUILD_DOCS" = "true" ]; then
+          ../python/bin/python3.11 -m dbt.cli.main docs generate --static --profiles-dir .
+          aws s3 cp target/static_index.html "$DOCS_URI/index.html" --content-type text/html --no-progress
+        fi
