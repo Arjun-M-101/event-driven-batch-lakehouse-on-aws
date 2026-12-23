@@ -55,7 +55,9 @@ resource "aws_iam_role_policy" "quicksight_vpc_policy" {
 resource "aws_quicksight_vpc_connection" "lakehouse" {
   count = local.quicksight_count
 
-  vpc_connection_id  = "${var.project_name}-vpc-connection"
+  # QuickSight remembers a deleted connection, and the network it was in, for some time. A new
+  # deployment has a new network, so it also needs a new ID.
+  vpc_connection_id  = "${var.project_name}-vpc-${random_id.bucket_suffix.hex}"
   name               = "${var.project_name}-vpc-connection"
   aws_account_id     = data.aws_caller_identity.current.account_id
   role_arn           = aws_iam_role.quicksight_vpc_role[0].arn
