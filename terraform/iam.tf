@@ -19,20 +19,22 @@ resource "aws_iam_role" "glue_job_role" {
 resource "aws_secretsmanager_secret" "youtube_api_key" {
   name        = "${var.project_name}-youtube-data-api-key"
   description = "YouTube Data API v3 key used by the Bronze-to-Silver Glue job"
+
+  recovery_window_in_days = 0 # deleted at once, so the next deployment can reuse the name
 }
 
 resource "aws_secretsmanager_secret" "redshift_credentials" {
   name        = "${var.project_name}-redshift-credentials"
-  description = "Redshift admin credentials used only by the VPC-connected Glue JDBC path and QuickSight"
+  description = "Redshift admin credentials used only inside the VPC: Glue load job, dbt build and QuickSight"
 
-  recovery_window_in_days = 7
+  recovery_window_in_days = 0
 }
 
 resource "aws_secretsmanager_secret_version" "redshift_credentials" {
   secret_id = aws_secretsmanager_secret.redshift_credentials.id
   secret_string = jsonencode({
     username = var.redshift_admin_username
-    password = var.redshift_admin_password
+    password = local.redshift_password
   })
 }
 
@@ -63,7 +65,6 @@ data "aws_iam_policy_document" "glue_job_policy" {
       "glue:CreateTable",
       "glue:UpdateTable",
       "glue:UpdatePartition",
-      "glue:GetCrawler",
       "glue:GetConnection",
       "glue:GetConnections",
     ]
@@ -183,10 +184,21 @@ data "aws_iam_policy_document" "sfn_execution_policy" {
       "glue:GetJobRun",
       "glue:GetJobRuns",
       "glue:BatchStopJobRun",
-      "glue:StartCrawler",
-      "glue:GetCrawler",
     ]
     resources = ["*"]
+  }
+
+  statement {
+    sid       = "RunDbt"
+    actions   = ["codebuild:StartBuild", "codebuild:StopBuild", "codebuild:BatchGetBuilds"]
+    resources = [aws_codebuild_project.dbt.arn]
+  }
+
+  # Step Functions uses this managed rule to learn that the build has finished.
+  statement {
+    sid       = "WaitForDbt"
+    actions   = ["events:PutTargets", "events:PutRule", "events:DescribeRule"]
+    resources = ["arn:aws:events:${var.aws_region}:${data.aws_caller_identity.current.account_id}:rule/StepFunctionsGetEventForCodeBuildStartBuildRule"]
   }
 
   statement {

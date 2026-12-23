@@ -1,3 +1,14 @@
+locals {
+  # Both jobs write Apache Iceberg tables through the Glue Data Catalog.
+  iceberg_conf = join(" --conf ", [
+    "spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions",
+    "spark.sql.catalog.glue_catalog=org.apache.iceberg.spark.SparkCatalog",
+    "spark.sql.catalog.glue_catalog.catalog-impl=org.apache.iceberg.aws.glue.GlueCatalog",
+    "spark.sql.catalog.glue_catalog.io-impl=org.apache.iceberg.aws.s3.S3FileIO",
+    "spark.sql.catalog.glue_catalog.warehouse=s3://${aws_s3_bucket.lakehouse.bucket}/",
+  ])
+}
+
 resource "aws_glue_catalog_database" "lakehouse" {
   name        = "youtube_lakehouse"
   description = "AWS Glue Data Catalog database for the YouTube medallion lakehouse"
@@ -24,6 +35,14 @@ resource "aws_s3_object" "api_client_module" {
   key          = "glue-scripts/api_client.py"
   source       = "${path.module}/../src/api_client.py"
   etag         = filemd5("${path.module}/../src/api_client.py")
+  content_type = "text/x-python"
+}
+
+resource "aws_s3_object" "lakehouse_tables_module" {
+  bucket       = aws_s3_bucket.lakehouse.id
+  key          = "glue-scripts/lakehouse_tables.py"
+  source       = "${path.module}/../src/lakehouse_tables.py"
+  etag         = filemd5("${path.module}/../src/lakehouse_tables.py")
   content_type = "text/x-python"
 }
 
@@ -72,32 +91,6 @@ resource "aws_glue_connection" "redshift" {
   ]
 }
 
-resource "aws_glue_crawler" "silver_crawler" {
-  name          = "${var.project_name}-silver-crawler"
-  database_name = aws_glue_catalog_database.lakehouse.name
-  role          = aws_iam_role.glue_job_role.arn
-
-  s3_target {
-    path = "s3://${aws_s3_bucket.lakehouse.bucket}/silver/youtube/"
-  }
-
-  schema_change_policy {
-    update_behavior = "UPDATE_IN_DATABASE"
-    delete_behavior = "LOG"
-  }
-
-  configuration = jsonencode({
-    Version = 1.0
-    Grouping = {
-      TableGroupingPolicy = "CombineCompatibleSchemas"
-    }
-  })
-
-  recrawl_policy {
-    recrawl_behavior = "CRAWL_EVERYTHING"
-  }
-}
-
 resource "aws_glue_job" "bronze_to_silver" {
   name         = "${var.project_name}-bronze-to-silver"
   role_arn     = aws_iam_role.glue_job_role.arn
@@ -106,7 +99,7 @@ resource "aws_glue_job" "bronze_to_silver" {
 
   number_of_workers = var.glue_worker_count
   timeout           = 30
-  max_retries       = 1
+  max_retries       = 0 # Step Functions retries once; two retry layers would multiply the cost
 
   command {
     name            = "glueetl"
@@ -120,9 +113,10 @@ resource "aws_glue_job" "bronze_to_silver" {
       "s3://${aws_s3_bucket.lakehouse.bucket}/${aws_s3_object.transform_logic_module.key}",
       "s3://${aws_s3_bucket.lakehouse.bucket}/${aws_s3_object.category_enrichment_module.key}",
       "s3://${aws_s3_bucket.lakehouse.bucket}/${aws_s3_object.api_client_module.key}",
+      "s3://${aws_s3_bucket.lakehouse.bucket}/${aws_s3_object.lakehouse_tables_module.key}",
     ])
     "--BRONZE_PATH"                      = "s3://${aws_s3_bucket.lakehouse.bucket}/"
-    "--SILVER_PATH"                      = "s3://${aws_s3_bucket.lakehouse.bucket}/silver/youtube/"
+    "--SILVER_PATH"                      = "s3://${aws_s3_bucket.lakehouse.bucket}/silver/videos/"
     "--QUARANTINE_PATH"                  = "s3://${aws_s3_bucket.lakehouse.bucket}/quarantine/youtube/"
     "--DQ_REPORT_PATH"                   = "s3://${aws_s3_bucket.lakehouse.bucket}/dq-reports/bronze-to-silver/"
     "--CATEGORY_REF_PATH"                = "s3://${aws_s3_bucket.lakehouse.bucket}/reference/categories/"
@@ -136,6 +130,8 @@ resource "aws_glue_job" "bronze_to_silver" {
     "--enable-observability-metrics"     = "true"
     "--enable-continuous-cloudwatch-log" = "true"
     "--job-bookmark-option"              = "job-bookmark-disable"
+    "--datalake-formats"                 = "iceberg"
+    "--conf"                             = local.iceberg_conf
   }
 
   execution_property { max_concurrent_runs = 1 }
@@ -153,7 +149,7 @@ resource "aws_glue_job" "silver_to_gold" {
 
   number_of_workers = var.glue_worker_count
   timeout           = 30
-  max_retries       = 1
+  max_retries       = 0 # Step Functions retries once; two retry layers would multiply the cost
 
   command {
     name            = "glueetl"
@@ -162,9 +158,12 @@ resource "aws_glue_job" "silver_to_gold" {
   }
 
   default_arguments = {
-    "--job-language"                     = "python"
-    "--extra-py-files"                   = "s3://${aws_s3_bucket.lakehouse.bucket}/${aws_s3_object.transform_logic_module.key}"
-    "--SILVER_PATH"                      = "s3://${aws_s3_bucket.lakehouse.bucket}/silver/youtube/"
+    "--job-language" = "python"
+    "--extra-py-files" = join(",", [
+      "s3://${aws_s3_bucket.lakehouse.bucket}/${aws_s3_object.transform_logic_module.key}",
+      "s3://${aws_s3_bucket.lakehouse.bucket}/${aws_s3_object.lakehouse_tables_module.key}",
+    ])
+    "--DIM_VIDEO_PATH"                   = "s3://${aws_s3_bucket.lakehouse.bucket}/gold/dim_video/"
     "--GOLD_PATH"                        = "s3://${aws_s3_bucket.lakehouse.bucket}/gold/category_daily_summary/"
     "--REDSHIFT_CONNECTION"              = aws_glue_connection.redshift.name
     "--REDSHIFT_TABLE"                   = "gold.category_daily_summary"
@@ -173,7 +172,6 @@ resource "aws_glue_job" "silver_to_gold" {
     "--CATEGORY_REF_PATH"                = "s3://${aws_s3_bucket.lakehouse.bucket}/reference/categories/"
     "--WATERMARK_PATH"                   = "s3://${aws_s3_bucket.lakehouse.bucket}/control/gold_watermark.json"
     "--INCREMENTAL_MODE"                 = tostring(var.gold_incremental_mode)
-    "--GOLD_ICEBERG_PATH"                = "s3://${aws_s3_bucket.lakehouse.bucket}/gold-iceberg/category_daily_summary/"
     "--enable-glue-datacatalog"          = "true"
     "--enable-metrics"                   = "true"
     "--enable-job-insights"              = "true"
@@ -181,7 +179,7 @@ resource "aws_glue_job" "silver_to_gold" {
     "--enable-continuous-cloudwatch-log" = "true"
     "--job-bookmark-option"              = "job-bookmark-disable"
     "--datalake-formats"                 = "iceberg"
-    "--conf"                             = "spark.sql.catalog.glue_catalog=org.apache.iceberg.spark.SparkCatalog --conf spark.sql.catalog.glue_catalog.warehouse=s3://${aws_s3_bucket.lakehouse.bucket}/gold-iceberg/ --conf spark.sql.catalog.glue_catalog.catalog-impl=org.apache.iceberg.aws.glue.GlueCatalog --conf spark.sql.catalog.glue_catalog.io-impl=org.apache.iceberg.aws.s3.S3FileIO --conf spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions"
+    "--conf"                             = local.iceberg_conf
   }
 
   connections = [aws_glue_connection.redshift.name]

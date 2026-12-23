@@ -13,14 +13,23 @@ from awsglue.dynamicframe import DynamicFrame
 from pyspark.context import SparkContext
 from pyspark.sql import functions as F
 
+from lakehouse_tables import (
+    GOLD_COLUMNS,
+    GOLD_TABLE,
+    SILVER_TABLE,
+    conform,
+    create_table_sql,
+    expire_old_snapshots,
+    refresh_video_history,
+)
 from transform_logic import advance_watermarks, parse_watermarks
 
 args = getResolvedOptions(
     sys.argv,
     [
         "JOB_NAME",
-        "SILVER_PATH",
         "GOLD_PATH",
+        "DIM_VIDEO_PATH",
         "CATEGORY_REF_PATH",
         "REDSHIFT_CONNECTION",
         "REDSHIFT_TABLE",
@@ -29,7 +38,6 @@ args = getResolvedOptions(
         "RUN_ID",
         "WATERMARK_PATH",
         "INCREMENTAL_MODE",
-        "GOLD_ICEBERG_PATH",
     ],
 )
 
@@ -72,14 +80,10 @@ def _write_watermarks(uri: str, watermarks: dict[str, str]) -> None:
     )
 
 
-spark.conf.set("spark.sql.parquet.compression.codec", "snappy")
-silver = spark.read.parquet(args["SILVER_PATH"]).withColumn("trending_date", F.to_date("trending_date"))
+silver = spark.table(SILVER_TABLE)
 
 watermarks: dict[str, str] = {}
 if incremental_mode:
-    # In incremental mode replace only the region/date folders in this run, so a
-    # retry rewrites them instead of adding the same rows again.
-    spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
     # One watermark per region: loading US must not hide the same dates for IN.
     watermarks = _read_watermarks(args["WATERMARK_PATH"])
     print(f"INCREMENTAL_MODE: watermarks per region: {watermarks or 'none, processing full history once'}")
@@ -131,35 +135,17 @@ print(f"Gold rows this run: {gold_row_count} (incremental_mode={incremental_mode
 
 
 def load_gold() -> None:
-    gold.write.mode("overwrite").partitionBy("region", "trending_date").parquet(args["GOLD_PATH"])
-
-    # --- Iceberg write: additive copy of Gold. If it fails the job stops here, so
-    # Redshift keeps its previous data and is never half-loaded.
-    ICEBERG_TABLE = "glue_catalog.youtube_lakehouse.category_daily_summary_iceberg"
-    spark.sql(f"""
-    CREATE TABLE IF NOT EXISTS {ICEBERG_TABLE} (
-        category_id INT, category_name STRING, trending_date DATE, region STRING,
-        video_count LONG, total_views LONG, total_likes LONG, total_dislikes LONG,
-        total_comments LONG, avg_views_per_video DOUBLE, avg_engagement_ratio DOUBLE
-    )
-    USING iceberg
-    PARTITIONED BY (region, trending_date)
-    LOCATION '{args["GOLD_ICEBERG_PATH"]}'
-""")
-
+    # Gold in the lake: one atomic Iceberg commit. A retry replaces the same
+    # partitions, so it cannot add rows twice. If it fails the job stops here,
+    # and Redshift keeps its previous data.
+    spark.sql(create_table_sql(GOLD_TABLE, GOLD_COLUMNS, ("region", "trending_date"), args["GOLD_PATH"]))
+    writer = conform(gold, GOLD_COLUMNS).writeTo(GOLD_TABLE)
     if incremental_mode:
-        gold.createOrReplaceTempView("gold_iceberg_updates")
-        spark.sql(f"""
-        MERGE INTO {ICEBERG_TABLE} t
-        USING gold_iceberg_updates s
-        ON t.category_id = s.category_id AND t.trending_date = s.trending_date AND t.region = s.region
-        WHEN MATCHED THEN UPDATE SET *
-        WHEN NOT MATCHED THEN INSERT *
-    """)
+        writer.overwritePartitions()
     else:
-        gold.writeTo(ICEBERG_TABLE).overwritePartitions()
+        writer.overwrite(F.lit(True))
 
-    print(f"Iceberg table {ICEBERG_TABLE} updated (incremental_mode={incremental_mode})")
+    refresh_video_history(spark, args["DIM_VIDEO_PATH"])
 
     gold_dyf = DynamicFrame.fromDF(gold, glue_context, "gold_dyf")
 
@@ -247,4 +233,5 @@ if incremental_mode and gold_row_count > 0:
     _write_watermarks(args["WATERMARK_PATH"], watermarks)
     print(f"INCREMENTAL_MODE: watermarks advanced to {watermarks}")
 
+expire_old_snapshots(spark)
 job.commit()

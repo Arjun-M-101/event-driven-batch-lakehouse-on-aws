@@ -237,6 +237,12 @@ def test_bad_numeric_field():
     assert result.reason == "INVALID_NUMERIC_FIELD"
 
 
+def test_excel_error_instead_of_video_id_is_rejected():
+    for broken in ("#NAME?", " #VALUE! "):
+        assert validate_and_clean_row({**GOOD_ROW, "video_id": broken}, "IN").reason == "INVALID_VIDEO_ID"
+    assert validate_and_clean_row({**GOOD_ROW, "video_id": "-abc_DEF123"}, "IN").valid
+
+
 def test_fractional_numeric_field_rejected():
     result = validate_and_clean_row(dict(GOOD_ROW, likes="4.2"), "US")
     assert result.reason == "INVALID_NUMERIC_FIELD"

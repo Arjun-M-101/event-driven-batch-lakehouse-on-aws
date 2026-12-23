@@ -1,0 +1,121 @@
+name: Deploy
+
+# Started by hand, because a running stack costs money. The order is:
+# tests -> plan (read-only role) -> your approval -> apply -> live check.
+# No AWS key is stored: GitHub signs in with a short-lived token (OIDC).
+on:
+  workflow_dispatch:
+    inputs:
+      live_check:
+        description: Upload test files and check the whole pipeline (about 15 minutes)
+        type: boolean
+        default: true
+
+concurrency:
+  group: aws
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ap-south-1
+  STATE_BUCKET: youtube-lakehouse-tfstate-${{ secrets.AWS_ACCOUNT_ID }}
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  TF_VAR_alert_email: ${{ secrets.ALERT_EMAIL }}
+  TF_VAR_quicksight_user_arn: ${{ secrets.QUICKSIGHT_USER_ARN }}
+
+jobs:
+  test:
+    name: Tests
+    uses: ./.github/workflows/ci.yml
+
+  plan:
+    name: Plan
+    needs: test
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Build the offline dbt bundle
+        run: |
+          python -m pip install --quiet uv
+          bash scripts/build_dbt_bundle.sh
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/youtube-lakehouse-ci-plan
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "~1.17.0"
+          terraform_wrapper: false
+      - run: terraform init -backend-config="bucket=$STATE_BUCKET"
+        working-directory: terraform
+      - name: terraform plan
+        working-directory: terraform
+        run: |
+          set -o pipefail
+          terraform plan -no-color -out=tfplan | tee plan.txt
+          { echo "## Plan"; grep -E '^(Plan:|No changes)' plan.txt; echo; echo "Open the Plan job for the details, then approve or reject."; } >> "$GITHUB_STEP_SUMMARY"
+      # The plan holds the generated password, so it stays in the private state
+      # bucket and never becomes a downloadable GitHub artifact.
+      - name: Keep the reviewed plan
+        run: |
+          tar czf plan.tgz terraform/tfplan terraform/trigger_pipeline.zip build/dbt_bundle.zip
+          aws s3 cp plan.tgz "s3://$STATE_BUCKET/plans/$GITHUB_RUN_ID.tgz" --no-progress
+
+  deploy:
+    name: Apply and check
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 115
+    environment: aws # waits for approval; only this environment can use the deploy role
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/youtube-lakehouse-ci-deploy
+          role-duration-seconds: 7200
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "~1.17.0"
+          terraform_wrapper: false
+      - name: Apply exactly the plan that was reviewed
+        run: |
+          aws s3 cp "s3://$STATE_BUCKET/plans/$GITHUB_RUN_ID.tgz" plan.tgz --no-progress
+          tar xzf plan.tgz
+          cd terraform
+          terraform init -backend-config="bucket=$STATE_BUCKET"
+          terraform apply -no-color tfplan
+          echo "BUCKET=$(terraform output -raw lakehouse_bucket_name)" >> "$GITHUB_ENV"
+      - name: Store the YouTube API key
+        run: |
+          if [ -z "$YOUTUBE_API_KEY" ]; then echo "No key set; the bundled category list is used."; exit 0; fi
+          aws secretsmanager put-secret-value --secret-id youtube-lakehouse-youtube-data-api-key --secret-string "$YOUTUBE_API_KEY" > /dev/null
+        env:
+          YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
+      - name: Live check from upload to dbt mart
+        if: inputs.live_check
+        run: |
+          python -m pip install --quiet boto3
+          python scripts/e2e_check.py --bucket "$BUCKET"
+      - name: Next step
+        run: |
+          { echo "## Deployed"; echo "Bucket: \`$BUCKET\`"; echo
+            echo "Upload data: \`aws s3 cp USvideos.csv s3://$BUCKET/bronze/youtube/\`"; echo
+            echo "**Run the Destroy workflow when you finish; the stack costs money while it exists.**"; } >> "$GITHUB_STEP_SUMMARY"

@@ -5,78 +5,58 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_call: # the deploy workflow runs these same checks first
+
+permissions:
+  contents: read
 
 jobs:
   python-tests:
-    name: Unit tests (pytest)
+    name: Unit, Spark and Iceberg tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
-      - name: Install test dependencies
-        run: python -m pip install -r requirements.txt -r requirements-spark.txt
-      - name: Run pytest
-        run: pytest tests/ -v
+          cache: pip
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17" # same Java and Spark version as Glue 5.1
+      - run: python -m pip install -r requirements.txt -r requirements-spark.txt
+      - run: pytest tests/ -v
 
   terraform-check:
-    name: Terraform fmt & validate
+    name: Terraform format and validate
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: hashicorp/setup-terraform@v3
+      - uses: actions/checkout@v6
+      - uses: hashicorp/setup-terraform@v4
         with:
-          terraform_version: "1.7.5"
-      - name: terraform fmt
-        run: terraform fmt -check -recursive terraform/
-      - name: terraform init
-        run: terraform init -backend=false
+          terraform_version: "~1.17.0"
+      - run: terraform fmt -check -recursive terraform/
+      - run: terraform init -backend=false
         working-directory: terraform
-      - name: terraform validate
-        run: terraform validate
+      - run: terraform validate
         working-directory: terraform
 
-  dbt-check:
-    name: dbt parse
+  dbt-and-templates:
+    name: dbt parse, CloudFormation and shell checks
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
-      - name: Install dbt
-        run: python -m pip install -r requirements-dbt.txt
-      - name: dbt deps
-        run: dbt deps
-        working-directory: dbt_project
-      - name: dbt parse
-        run: dbt parse --profiles-dir .
+          cache: pip
+      - run: python -m pip install -r requirements-dbt.txt cfn-lint
+      - run: cfn-lint bootstrap/github-oidc.yaml
+      - run: bash -n scripts/build_dbt_bundle.sh
+      - run: python -m json.tool step_functions/state_machine.json > /dev/null
+      - run: dbt deps && dbt parse --profiles-dir .
         working-directory: dbt_project
         env:
           REDSHIFT_HOST: localhost
           REDSHIFT_USER: ci
           REDSHIFT_PASSWORD: ci
-
-  terraform-plan-on-main:
-    name: Terraform plan on main
-    needs: [python-tests, terraform-check, dbt-check]
-    if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: hashicorp/setup-terraform@v3
-        with:
-          terraform_version: "1.7.5"
-      - name: terraform init
-        run: terraform init
-        working-directory: terraform
-      - name: terraform plan
-        run: terraform plan -no-color
-        working-directory: terraform
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          TF_VAR_alert_email: ${{ secrets.ALERT_EMAIL }}
-          TF_VAR_quicksight_user_arn: ${{ secrets.QUICKSIGHT_USER_ARN }}
-          TF_VAR_redshift_admin_password: ${{ secrets.REDSHIFT_ADMIN_PASSWORD }}

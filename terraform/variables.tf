@@ -23,14 +23,10 @@ variable "redshift_admin_username" {
 }
 
 variable "redshift_admin_password" {
-  description = "Strong Redshift admin password. Supply with TF_VAR_redshift_admin_password; never commit it."
+  description = "Optional. Leave empty and Terraform generates a strong one."
   type        = string
+  default     = ""
   sensitive   = true
-}
-
-variable "redshift_publicly_accessible" {
-  type    = bool
-  default = false # QuickSight-safe default; only true transiently for dbt
 }
 
 variable "alert_email" {
@@ -39,8 +35,9 @@ variable "alert_email" {
 }
 
 variable "quicksight_user_arn" {
-  description = "QuickSight user ARN allowed to access the project dashboard resources"
+  description = "QuickSight user ARN that owns the dashboard resources. Leave empty to deploy without QuickSight."
   type        = string
+  default     = ""
 }
 
 variable "min_dq_pass_rate" {
@@ -71,14 +68,20 @@ variable "glue_worker_count" {
   }
 }
 
-variable "dbt_local_access_cidr" {
-  description = "CIDR allowed to reach Redshift 5439 during a guarded dbt run. Supply with TF_VAR_dbt_local_access_cidr."
-  type        = string
-  default     = "127.0.0.1/32"
-}
-
 variable "gold_incremental_mode" {
   description = "If true, Silver->Gold only processes rows newer than each region's watermark and MERGEs into Redshift instead of a full refresh. Default false is a full refresh."
   type        = bool
   default     = false
+}
+
+variable "redshift_daily_rpu_hours" {
+  description = "Redshift RPU-hours allowed per day. Queries stop for the day after that."
+  type        = number
+  default     = 16
+}
+
+variable "delete_bucket_on_destroy" {
+  description = "Lets terraform destroy empty the lakehouse bucket. True for a demo whose data can be loaded again; set false where the data matters."
+  type        = bool
+  default     = true
 }

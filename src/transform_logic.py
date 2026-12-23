@@ -126,6 +126,12 @@ def validate_and_clean_row(row: Mapping[str, Any], region: str | None) -> Valida
         if field not in source or source[field] is None or str(source[field]).strip() == "":
             return ValidationResult(source, "MISSING_REQUIRED_FIELD")
 
+    # "#NAME?" and "#VALUE!" are Excel errors: an id starting with "-" or "=" was
+    # read as a formula before the file was published. The real id is lost, and
+    # keeping the row would merge hundreds of different videos into one.
+    if str(source["video_id"]).strip().startswith("#"):
+        return ValidationResult(source, "INVALID_VIDEO_ID")
+
     category_id = parse_int_safe(source["category_id"])
     views = parse_int_safe(source["views"])
     likes = parse_int_safe(source["likes"])

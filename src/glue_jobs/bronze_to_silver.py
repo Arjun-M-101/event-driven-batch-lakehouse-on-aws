@@ -22,6 +22,7 @@ from pyspark.storagelevel import StorageLevel
 
 from api_client import fetch_category_metadata
 from category_enrichment import parse_category_api_response
+from lakehouse_tables import SILVER_COLUMNS, SILVER_TABLE, conform, create_table_sql
 from transform_logic import (
     DEDUPE_ORDER,
     data_quality_report,
@@ -54,8 +55,6 @@ glue_context = GlueContext(sc)
 spark = glue_context.spark_session
 job = Job(glue_context)
 job.init(args["JOB_NAME"], args)
-spark.conf.set("spark.sql.parquet.compression.codec", "snappy")
-spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
 
 s3 = boto3.client("s3")
 secrets = boto3.client("secretsmanager")
@@ -242,7 +241,9 @@ else:
     # Silver is written only when the gate will pass. Writing it earlier let the
     # rows of a blocked file reach Gold on the next successful run.
     if report["pass"]:
-        silver_df.write.mode("overwrite").partitionBy("region", "trending_date").parquet(args["SILVER_PATH"])
+        spark.sql(create_table_sql(SILVER_TABLE, SILVER_COLUMNS, ("region", "trending_date"), args["SILVER_PATH"]))
+        # One atomic Iceberg commit that replaces only the region/date partitions in this file.
+        conform(silver_df, SILVER_COLUMNS).writeTo(SILVER_TABLE).overwritePartitions()
     else:
         print("DATA QUALITY GATE: file blocked, Silver left unchanged")
     report["silver_written"] = report["pass"]

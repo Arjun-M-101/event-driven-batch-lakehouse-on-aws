@@ -9,15 +9,14 @@ The project keeps the same learning narrative as the open-source batch version b
 | Raw storage | S3 Bronze |
 | Validation / normalization | Glue Spark |
 | Rejected rows | S3 Quarantine |
-| Curated lake data | S3 Silver Parquet |
+| Curated lake data | Silver, Gold and video history as Apache Iceberg tables on S3 |
 | Catalog | Glue Data Catalog |
 | Orchestration | Step Functions |
 | Event trigger | Lambda |
 | Backstop trigger | EventBridge Scheduler |
-| Gold table-format copy | Apache Iceberg on S3, registered in the Glue Data Catalog (Athena time travel) |
 | Warehouse | Redshift Serverless |
 | Ad-hoc detail | Athena |
-| Semantic SQL layer | dbt on Redshift |
+| Semantic SQL layer | dbt on Redshift, run by CodeBuild inside the VPC |
 | BI | QuickSight |
 | Alerts | SNS |
 | Secrets | Secrets Manager |
@@ -25,30 +24,39 @@ The project keeps the same learning narrative as the open-source batch version b
 
 ## Data grain
 
-### Silver
+### Silver - `silver_videos` (Iceberg)
 
-One row per `(video_id, trending_date, region)` after validation/deduplication.
+One row per `(video_id, trending_date, region)` after validation and deduplication.
 
-### Gold
+### Gold - `gold_category_daily_summary` (Iceberg) and `gold.category_daily_summary` (Redshift)
 
-One row per `(category_id, trending_date, region)`.
+One row per `(category_id, trending_date, region)`. A category can trend on the same date in several countries, so region is part of the key.
 
-This is important because a category can trend on the same date in multiple countries and should not collide in a uniqueness test.
+### Video history - `gold_dim_video` (Iceberg, SCD Type 2)
+
+One row per `(region, video_id, version)`. `video_key` is the surrogate key and stays the same on every rebuild. A new version starts on the first day the title, channel or category is different. `effective_to` is the day before the next version, or null for the current one.
 
 ## Runtime boundaries
 
-The S3-trigger Lambda is intentionally small. It does not transform data or call Glue itself; it starts one Step Functions execution. Step Functions owns the workflow contract, retries, DQ gate, crawler sequencing and alerts.
+The S3-trigger Lambda only starts one Step Functions execution. Step Functions owns the order of the steps, retries, the quality gate, dbt and alerts.
 
-The Bronze->Silver Glue job is not placed in the private VPC because it intentionally calls the YouTube Data API. The Silver->Gold Glue job uses the private Redshift Glue connection and therefore runs through the project VPC.
+The Bronze->Silver job runs outside the VPC because it calls the YouTube Data API. The Silver->Gold job and the dbt build run inside it, next to Redshift. The VPC has no route to the internet, so dbt runs from a bundle that already holds Python, dbt and its packages.
 
 ## Failure behavior
 
-- Invalid rows -> quarantine + DQ report.
-- Duplicate rows -> quarantine with `DUPLICATE_ROW` + DQ report.
-- DQ validity rate below threshold -> SNS alert + pipeline failure.
-- Glue/crawler/runtime error -> Step Functions retry, then SNS alert + pipeline failure.
-- YouTube API failure -> use the existing S3 category reference and continue, so a temporary external API outage does not destroy an otherwise valid batch.
+- Invalid row -> quarantine and quality report.
+- Duplicate row -> quarantine with `DUPLICATE_ROW`.
+- File below the quality threshold -> nothing is written to Silver, SNS e-mail, run marked failed.
+- Glue error -> one retry by Step Functions, then SNS e-mail.
+- Gold or history write fails -> the job stops before Redshift, which keeps its previous rows.
+- dbt test fails -> the mart is not rebuilt, SNS e-mail.
+- YouTube API failure -> the category reference in S3 is used and the run continues.
+- Run longer than two hours, or trigger Lambda error -> CloudWatch alarm.
 
-## Production follow-up
+## Deployment
 
-For a team deployment, use a remote encrypted Terraform backend, IAM Identity Center/assume-role instead of a long-lived admin user, a separate read-only Redshift BI user, formal GitHub OIDC deployment, centralized log retention policies, and a formal approval gate before infrastructure apply.
+Terraform state is in a private, versioned S3 bucket with native locking. GitHub Actions signs in with OIDC: a read-only role makes the plan, and a deploy role that only the approved `aws` environment can use applies that same plan.
+
+## What a team would add
+
+Separate development and production accounts, a read-only Redshift user for BI, a permissions boundary on the roles that the deploy role creates, and IAM Identity Center for people.

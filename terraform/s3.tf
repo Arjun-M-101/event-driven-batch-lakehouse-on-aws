@@ -4,7 +4,7 @@ resource "random_id" "bucket_suffix" {
 
 resource "aws_s3_bucket" "lakehouse" {
   bucket        = "${var.project_name}-${random_id.bucket_suffix.hex}"
-  force_destroy = false
+  force_destroy = var.delete_bucket_on_destroy
 }
 
 resource "aws_s3_bucket_versioning" "lakehouse" {
@@ -57,6 +57,22 @@ resource "aws_s3_bucket_lifecycle_configuration" "lakehouse" {
     filter { prefix = "redshift-tmp/" }
     expiration { days = 7 }
     noncurrent_version_expiration { noncurrent_days = 7 }
+  }
+
+  rule {
+    id     = "expire-athena-results"
+    status = "Enabled"
+    filter { prefix = "athena-results/" }
+    expiration { days = 7 }
+    noncurrent_version_expiration { noncurrent_days = 7 }
+  }
+
+  # Iceberg keeps its own history, so S3 versions are only a short safety net.
+  rule {
+    id     = "expire-old-versions"
+    status = "Enabled"
+    filter { prefix = "" }
+    noncurrent_version_expiration { noncurrent_days = 30 }
   }
 
   rule {

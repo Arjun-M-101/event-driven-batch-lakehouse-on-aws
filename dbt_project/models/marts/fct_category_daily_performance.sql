@@ -22,6 +22,11 @@ select
     staged.total_comments,
     staged.total_dislikes,
     staged.avg_views_per_video,
+    -- Two different questions. engagement_rate is the category's real rate:
+    -- all likes and comments over all views. avg_engagement_ratio is the mean
+    -- of the per-video ratios, so a tiny video counts as much as a viral one.
+    ((staged.total_likes + staged.total_comments)::double precision
+        / nullif(staged.total_views, 0))::decimal(9, 6) as engagement_rate,
     staged.avg_engagement_ratio,
     rank() over (
         partition by staged.trending_date, staged.region
