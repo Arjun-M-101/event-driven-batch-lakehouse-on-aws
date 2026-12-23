@@ -67,7 +67,7 @@ resource "aws_codebuild_project" "dbt" {
   vpc_config {
     vpc_id             = aws_vpc.lakehouse.id
     subnets            = [aws_subnet.lakehouse_a.id, aws_subnet.lakehouse_b.id]
-    security_group_ids = [aws_security_group.glue_components.id]
+    security_group_ids = [aws_security_group.warehouse_clients.id]
   }
 
   logs_config {

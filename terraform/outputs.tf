@@ -10,12 +10,8 @@ output "lambda_trigger_function_name" {
   value = aws_lambda_function.trigger_pipeline.function_name
 }
 
-output "glue_job_bronze_to_silver_name" {
-  value = aws_glue_job.bronze_to_silver.name
-}
-
-output "glue_job_silver_to_gold_name" {
-  value = aws_glue_job.silver_to_gold.name
+output "glue_job_name" {
+  value = aws_glue_job.etl.name
 }
 
 output "redshift_workgroup_name" {
