@@ -68,6 +68,14 @@ class FakeS3:
             raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
         return {"Body": io.BytesIO(path.read_bytes())}
 
+    def get_paginator(self, _):
+        return self
+
+    def paginate(self, Bucket, Prefix):
+        path = Path("/") / Prefix
+        files = [path] if path.is_file() else [item for item in path.rglob("*") if item.is_file()]
+        return [{"Contents": [{"Size": item.stat().st_size} for item in files]}]
+
 
 class Lake:
     def __init__(self, root, spark, monkeypatch):
@@ -103,7 +111,8 @@ class Lake:
             "CATEGORY_REF_PATH": f"{self.root}/reference/categories/", "YOUTUBE_API_KEY_SECRET_NAME": "none",
             "MIN_DQ_PASS_RATE": "0.95", "GOLD_PATH": f"{self.root}/gold/", "DIM_VIDEO_PATH": f"{self.root}/dim_video/",
             "GOLD_EXPORT_PATH": f"{self.root}/redshift-tmp/gold/",
-            "WATERMARK_PATH": f"{self.root}/control/gold_watermark.json", "INCREMENTAL_MODE": str(incremental).lower()}
+            "WATERMARK_PATH": f"{self.root}/control/gold_watermark.json", "INCREMENTAL_MODE": str(incremental).lower(),
+            "ONE_MACHINE_LIMIT_MB": "1000"}
 
     def _with_fake_s3(self, work):
         with self.monkeypatch.context() as patch:
@@ -359,3 +368,24 @@ def test_the_glue_script_runs_both_halves_and_stops_at_the_gate(lake):
     assert json.loads((lake.root / "dq/blocked.json").read_text())["pass"] is False
     assert not (lake.root / "redshift-tmp/gold/blocked").exists()  # nothing for Redshift to load
     assert lake.table("silver_videos").where("region = 'IN'").count() == 0
+
+
+@pytest.mark.parametrize("limit, expected", [("1000", True), ("0", False)])
+def test_only_a_small_run_stays_on_one_machine(tmp_path, spark, monkeypatch, limit, expected):
+    import s3_files
+    lake = Lake(tmp_path, spark, monkeypatch)
+    args = {**lake._args(lake.upload("USvideos.csv", [])), "ONE_MACHINE_LIMIT_MB": limit}
+    assert lake._with_fake_s3(lambda: s3_files.fits_one_machine(args)) is expected
+
+
+def test_the_daily_run_reads_every_file(lake):
+    lake.upload("USvideos.csv", [video("u1")])
+    lake.upload("INvideos.csv", [video("i1")])
+    lake.whole_job("all")
+    assert {row[0] for row in lake.gold_lake_rows()} == {"IN", "US"}
+
+
+def test_no_glue_argument_is_empty():
+    """Glue drops an empty value and the job then stops with an argument error."""
+    assert not re.findall(r'"--\w+"\s*=\s*""', (ROOT / "terraform/glue.tf").read_text())
+    assert 'triggeredKey = "all"' in (ROOT / "terraform/eventbridge.tf").read_text()
