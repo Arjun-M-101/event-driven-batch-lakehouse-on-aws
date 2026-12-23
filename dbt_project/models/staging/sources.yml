@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: gold
-    description: "Gold-layer tables loaded into Redshift Serverless by the silver_to_gold Glue job"
+    description: "Gold-layer tables loaded into Redshift Serverless by the load step of the pipeline"
     schema: gold
     tables:
       - name: category_daily_summary
