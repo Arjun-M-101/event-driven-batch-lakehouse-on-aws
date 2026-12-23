@@ -1,13 +1,13 @@
 {
-  "Comment": "YouTube Lakehouse batch pipeline: Glue Bronze->Silver, data quality gate, Glue Silver->Gold with SCD Type 2, private dbt build, SNS on failure.",
-  "StartAt": "BronzeToSilver",
+  "Comment": "YouTube Lakehouse batch pipeline: one Glue job (Bronze to Gold), data quality gate, Redshift COPY in one transaction, private dbt build, SNS on failure.",
+  "StartAt": "LakehouseEtl",
   "TimeoutSeconds": 7200,
   "States": {
-    "BronzeToSilver": {
+    "LakehouseEtl": {
       "Type": "Task",
       "Resource": "arn:aws:states:::glue:startJobRun.sync",
       "Parameters": {
-        "JobName": "${bronze_to_silver_job_name}",
+        "JobName": "${etl_job_name}",
         "Arguments": {
           "--BRONZE_FILE.$": "$.triggeredKey",
           "--DQ_REPORT_KEY.$": "States.Format('dq-reports/bronze-to-silver/{}.json', $$.Execution.Name)",
@@ -71,36 +71,31 @@
         {
           "Variable": "$.dq.report.pass",
           "BooleanEquals": true,
-          "Next": "SilverToGold"
+          "Next": "LoadRedshift"
         }
       ],
       "Default": "NotifyDataQualityFailure"
     },
-    "SilverToGold": {
+    "LoadRedshift": {
+      "Comment": "COPY the Gold file and swap the live table, all in one transaction. Redshift stays private: this goes through its API, not the network.",
       "Type": "Task",
-      "Resource": "arn:aws:states:::glue:startJobRun.sync",
-      "Parameters": {
-        "JobName": "${silver_to_gold_job_name}",
-        "Arguments": {
-          "--RUN_ID.$": "$$.Execution.Name"
-        }
+      "QueryLanguage": "JSONata",
+      "Resource": "arn:aws:states:::aws-sdk:redshiftdata:batchExecuteStatement",
+      "Arguments": {
+        "WorkgroupName": "${redshift_workgroup}",
+        "Database": "${redshift_database}",
+        "SecretArn": "${redshift_secret_arn}",
+        "StatementName": "load-gold",
+        "Sqls": "${load_statements}"
       },
+      "Output": "{% $merge([$states.input, {'load': {'Id': $states.result.Id}}]) %}",
       "Retry": [
         {
           "ErrorEquals": [
-            "Glue.ConcurrentRunsExceededException"
-          ],
-          "IntervalSeconds": 30,
-          "MaxAttempts": 20,
-          "BackoffRate": 1.0
-        },
-        {
-          "ErrorEquals": [
-            "Glue.AWSGlueException",
             "States.TaskFailed"
           ],
-          "IntervalSeconds": 30,
-          "MaxAttempts": 1,
+          "IntervalSeconds": 5,
+          "MaxAttempts": 2,
           "BackoffRate": 2.0
         }
       ],
@@ -112,8 +107,67 @@
           "Next": "NotifyPipelineFailure"
         }
       ],
-      "Next": "DbtBuild",
-      "ResultPath": null
+      "Next": "WaitForLoad"
+    },
+    "WaitForLoad": {
+      "Type": "Wait",
+      "Seconds": 2,
+      "Next": "CheckLoad"
+    },
+    "CheckLoad": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:redshiftdata:describeStatement",
+      "Parameters": {
+        "Id.$": "$.load.Id"
+      },
+      "ResultSelector": {
+        "Id.$": "$.Id",
+        "Status.$": "$.Status"
+      },
+      "ResultPath": "$.load",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "NotifyPipelineFailure"
+        }
+      ],
+      "Next": "LoadFinished"
+    },
+    "LoadFinished": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.load.Status",
+          "StringEquals": "FINISHED",
+          "Next": "DbtBuild"
+        },
+        {
+          "Or": [
+            {
+              "Variable": "$.load.Status",
+              "StringEquals": "FAILED"
+            },
+            {
+              "Variable": "$.load.Status",
+              "StringEquals": "ABORTED"
+            }
+          ],
+          "Next": "NotifyPipelineFailure"
+        }
+      ],
+      "Default": "WaitForLoad"
     },
     "DbtBuild": {
       "Type": "Task",
@@ -151,7 +205,7 @@
       "Parameters": {
         "TopicArn": "${sns_topic_arn}",
         "Subject": "YouTube Lakehouse pipeline failed",
-        "Message.$": "States.Format('Execution {} failed. Open it in Step Functions: the red step shows whether Glue, dbt or the report read failed.', $$.Execution.Name)"
+        "Message.$": "States.Format('Execution {} failed. Open it in Step Functions: the red step shows whether Glue, the Redshift load or dbt failed.', $$.Execution.Name)"
       },
       "Next": "PipelineFailed"
     },
