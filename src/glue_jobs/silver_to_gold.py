@@ -13,6 +13,8 @@ from awsglue.dynamicframe import DynamicFrame
 from pyspark.context import SparkContext
 from pyspark.sql import functions as F
 
+from transform_logic import advance_watermarks, parse_watermarks
+
 args = getResolvedOptions(
     sys.argv,
     [
@@ -47,26 +49,25 @@ def _bucket_and_key(s3_uri: str):
     return bucket, key
 
 
-def _read_watermark(uri: str) -> str | None:
+def _read_watermarks(uri: str) -> dict[str, str]:
     bucket, key = _bucket_and_key(uri)
     try:
         obj = s3.get_object(Bucket=bucket, Key=key)
-        return json.loads(obj["Body"].read().decode("utf-8"))["last_trending_date"]
+        return parse_watermarks(json.loads(obj["Body"].read().decode("utf-8")))
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") in {"NoSuchKey", "404", "NotFound"}:
-            return None
-        print(f"WARNING: watermark read failed, treating as first run: {exc}")
-        return None
+        if exc.response.get("Error", {}).get("Code") not in {"NoSuchKey", "404", "NotFound"}:
+            print(f"WARNING: watermark read failed, treating as first run: {exc}")
+        return {}
     except Exception as exc:  # noqa: BLE001
         print(f"WARNING: watermark read failed, treating as first run: {exc}")
-        return None
+        return {}
 
 
-def _write_watermark(uri: str, value: str) -> None:
+def _write_watermarks(uri: str, watermarks: dict[str, str]) -> None:
     bucket, key = _bucket_and_key(uri)
     s3.put_object(
         Bucket=bucket, Key=key,
-        Body=json.dumps({"last_trending_date": value}).encode("utf-8"),
+        Body=json.dumps({"watermarks": watermarks}).encode("utf-8"),
         ContentType="application/json",
     )
 
@@ -74,19 +75,20 @@ def _write_watermark(uri: str, value: str) -> None:
 spark.conf.set("spark.sql.parquet.compression.codec", "snappy")
 silver = spark.read.parquet(args["SILVER_PATH"]).withColumn("trending_date", F.to_date("trending_date"))
 
-watermark_date = None
+watermarks: dict[str, str] = {}
 if incremental_mode:
-    watermark_date = _read_watermark(args["WATERMARK_PATH"])
-    if watermark_date:
-        print(f"INCREMENTAL_MODE: processing rows with trending_date > {watermark_date}")
-        silver = silver.filter(F.col("trending_date") > F.lit(watermark_date))
-    else:
-        print("INCREMENTAL_MODE: no watermark found — this is the first incremental run, processing full history once")
-
-if incremental_mode and silver.rdd.isEmpty():
-    print("INCREMENTAL_MODE: no new rows since last watermark — nothing to do")
-    job.commit()
-    sys.exit(0)
+    # In incremental mode replace only the region/date folders in this run, so a
+    # retry rewrites them instead of adding the same rows again.
+    spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
+    # One watermark per region: loading US must not hide the same dates for IN.
+    watermarks = _read_watermarks(args["WATERMARK_PATH"])
+    print(f"INCREMENTAL_MODE: watermarks per region: {watermarks or 'none, processing full history once'}")
+    already_loaded = F.lit(False)
+    for region, last_date in watermarks.items():
+        already_loaded = already_loaded | (
+            (F.col("region") == region) & (F.col("trending_date") <= F.lit(last_date).cast("date"))
+        )
+    silver = silver.filter(~already_loaded)
 
 # Category names are enriched from the small JSON reference refreshed by the
 # Bronze->Silver job. category_name is a lookup keyed only on category_id, so
@@ -127,13 +129,14 @@ gold = gold.persist()
 gold_row_count = gold.count()
 print(f"Gold rows this run: {gold_row_count} (incremental_mode={incremental_mode})")
 
-gold.write.mode("overwrite" if not incremental_mode else "append") \
-    .partitionBy("region", "trending_date").parquet(args["GOLD_PATH"])
 
-# --- Iceberg write: independent, additive copy of Gold. Failing here never
-# reaches the Redshift/dbt/QuickSight path below, which stays untouched.
-ICEBERG_TABLE = "glue_catalog.youtube_lakehouse.category_daily_summary_iceberg"
-spark.sql(f"""
+def load_gold() -> None:
+    gold.write.mode("overwrite").partitionBy("region", "trending_date").parquet(args["GOLD_PATH"])
+
+    # --- Iceberg write: additive copy of Gold. If it fails the job stops here, so
+    # Redshift keeps its previous data and is never half-loaded.
+    ICEBERG_TABLE = "glue_catalog.youtube_lakehouse.category_daily_summary_iceberg"
+    spark.sql(f"""
     CREATE TABLE IF NOT EXISTS {ICEBERG_TABLE} (
         category_id INT, category_name STRING, trending_date DATE, region STRING,
         video_count LONG, total_views LONG, total_likes LONG, total_dislikes LONG,
@@ -144,24 +147,24 @@ spark.sql(f"""
     LOCATION '{args["GOLD_ICEBERG_PATH"]}'
 """)
 
-if incremental_mode:
-    gold.createOrReplaceTempView("gold_iceberg_updates")
-    spark.sql(f"""
+    if incremental_mode:
+        gold.createOrReplaceTempView("gold_iceberg_updates")
+        spark.sql(f"""
         MERGE INTO {ICEBERG_TABLE} t
         USING gold_iceberg_updates s
         ON t.category_id = s.category_id AND t.trending_date = s.trending_date AND t.region = s.region
         WHEN MATCHED THEN UPDATE SET *
         WHEN NOT MATCHED THEN INSERT *
     """)
-else:
-    gold.writeTo(ICEBERG_TABLE).overwritePartitions()
+    else:
+        gold.writeTo(ICEBERG_TABLE).overwritePartitions()
 
-print(f"Iceberg table {ICEBERG_TABLE} updated (incremental_mode={incremental_mode})")
+    print(f"Iceberg table {ICEBERG_TABLE} updated (incremental_mode={incremental_mode})")
 
-gold_dyf = DynamicFrame.fromDF(gold, glue_context, "gold_dyf")
+    gold_dyf = DynamicFrame.fromDF(gold, glue_context, "gold_dyf")
 
-if incremental_mode:
-    postactions = f"""
+    if incremental_mode:
+        postactions = f"""
         MERGE INTO {args['REDSHIFT_TABLE']}
         USING {args['REDSHIFT_STAGE_TABLE']} AS stage
         ON {args['REDSHIFT_TABLE']}.category_id = stage.category_id
@@ -187,24 +190,28 @@ if incremental_mode:
         );
         TRUNCATE TABLE {args['REDSHIFT_STAGE_TABLE']};
     """
-else:
-    postactions = f"""
-        TRUNCATE TABLE {args['REDSHIFT_TABLE']};
+    else:
+        # DELETE, not TRUNCATE: Redshift commits a TRUNCATE at once, so a failure
+        # before the INSERT would leave the live table empty. This swap is atomic.
+        postactions = f"""
+        BEGIN;
+        DELETE FROM {args['REDSHIFT_TABLE']};
         INSERT INTO {args['REDSHIFT_TABLE']}
         SELECT category_id, category_name, trending_date, region,
                video_count, total_views, total_likes, total_dislikes,
                total_comments, avg_views_per_video, avg_engagement_ratio
         FROM {args['REDSHIFT_STAGE_TABLE']};
+        COMMIT;
         TRUNCATE TABLE {args['REDSHIFT_STAGE_TABLE']};
     """
 
-glue_context.write_dynamic_frame.from_jdbc_conf(
-    frame=gold_dyf,
-    catalog_connection=args["REDSHIFT_CONNECTION"],
-    connection_options={
-        "dbtable": args["REDSHIFT_STAGE_TABLE"],
-        "database": "youtube_lakehouse",
-        "preactions": f"""
+    glue_context.write_dynamic_frame.from_jdbc_conf(
+        frame=gold_dyf,
+        catalog_connection=args["REDSHIFT_CONNECTION"],
+        connection_options={
+            "dbtable": args["REDSHIFT_STAGE_TABLE"],
+            "database": "youtube_lakehouse",
+            "preactions": f"""
             CREATE SCHEMA IF NOT EXISTS gold;
             CREATE TABLE IF NOT EXISTS {args['REDSHIFT_STAGE_TABLE']} (
                 category_id INTEGER,
@@ -221,16 +228,23 @@ glue_context.write_dynamic_frame.from_jdbc_conf(
             );
             TRUNCATE TABLE {args['REDSHIFT_STAGE_TABLE']};
         """,
-        "postactions": postactions,
-        "redshiftTmpDir": args["REDSHIFT_TMP_DIR"],
-    },
-    redshift_tmp_dir=args["REDSHIFT_TMP_DIR"],
-)
+            "postactions": postactions,
+            "redshiftTmpDir": args["REDSHIFT_TMP_DIR"],
+        },
+        redshift_tmp_dir=args["REDSHIFT_TMP_DIR"],
+    )
+
+
+if incremental_mode and gold_row_count == 0:
+    print("INCREMENTAL_MODE: no new rows for any region, nothing to do")
+else:
+    load_gold()
 
 if incremental_mode and gold_row_count > 0:
-    new_watermark = gold.agg(F.max("trending_date")).collect()[0][0]
-    if new_watermark:
-        _write_watermark(args["WATERMARK_PATH"], str(new_watermark))
-        print(f"INCREMENTAL_MODE: watermark advanced to {new_watermark}")
+    loaded = {row["region"]: str(row["last_date"]) for row in
+              gold.groupBy("region").agg(F.max("trending_date").alias("last_date")).collect()}
+    watermarks = advance_watermarks(watermarks, loaded)
+    _write_watermarks(args["WATERMARK_PATH"], watermarks)
+    print(f"INCREMENTAL_MODE: watermarks advanced to {watermarks}")
 
 job.commit()

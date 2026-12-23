@@ -78,7 +78,7 @@ variable "dbt_local_access_cidr" {
 }
 
 variable "gold_incremental_mode" {
-  description = "If true, Silver->Gold only processes rows newer than the last watermark and MERGEs into Redshift instead of a full TRUNCATE+INSERT. Default false preserves the original full-refresh behavior."
+  description = "If true, Silver->Gold only processes rows newer than each region's watermark and MERGEs into Redshift instead of a full refresh. Default false is a full refresh."
   type        = bool
   default     = false
 }

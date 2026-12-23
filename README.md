@@ -18,7 +18,7 @@
 
 ![Event-driven batch pipeline flowchart](screenshots/AWS_Event-Driven_Batch_Pipeline_Flowchart.png)
 
-<p align="justify">A daily <strong>EventBridge Scheduler</strong> run also fires the same state machine with an empty <code>triggeredKey</code>, so Bronze → Silver reprocesses the full Bronze prefix as a backstop even if no new file lands that day.</p>
+<p align="justify">A daily <strong>EventBridge Scheduler</strong> run also fires the same state machine with an empty <code>triggeredKey</code>, so Bronze → Silver reprocesses every file under <code>bronze/youtube/</code> as a backstop even if no new file lands that day. Each file is judged on its own, so one bad file cannot hide behind good ones.</p>
 
 ## ✅ Every AWS service this project actually uses
 
@@ -298,7 +298,9 @@ terraform apply -var="redshift_admin_password=$TF_VAR_redshift_admin_password"
 - Each row is validated **partition-by-partition** via `validate_and_clean_row`: required fields present, numeric fields parseable and non-negative, `trending_date` parseable, region resolved from filename.
 - Rows that fail any check are quarantined to `s3://<bucket>/quarantine/youtube/` partitioned by `quarantine_reason` - nothing is silently dropped.
 - Surviving rows are deduplicated on `(video_id, trending_date, region)` - this grain matters: it's what stops a legitimately repeated video on a different day, or the same video trending in two different regions, from being treated as an accidental duplicate.
-- A **data-quality report** (`total_bronze_rows`, `validity_rate`, `duplicate_rate`, `reasons` breakdown) is written to S3 and read back by Step Functions to decide whether to continue.
+- When duplicates carry different numbers, the row with the highest `views` (then likes, comments, dislikes) is kept. The counts are running totals, so that is the latest snapshot, and every run keeps the same row.
+- A **data-quality report** (`total_bronze_rows`, `validity_rate`, `duplicate_rate`, `reasons` breakdown, and the validity of each file under `files`) is written to S3 and read back by Step Functions to decide whether to continue.
+- **Silver is written only when the report passes.** A blocked file leaves Silver as it was, so none of its rows can reach Gold on a later run.
 - Category names are enriched via a live YouTube Data API v3 call, with the last-known-good reference JSON in S3 as a fallback if the API call fails.
 - Output is written to `s3://<bucket>/silver/youtube/`, partitioned by `region`/`trending_date`, with **dynamic partition overwrite** - a fresh run for one region/date only replaces that partition, leaving every other region and date untouched.
 
@@ -306,8 +308,8 @@ terraform apply -var="redshift_admin_password=$TF_VAR_redshift_admin_password"
 - Every run re-reads the **entire** Silver dataset (all regions, all history so far) and does a full distributed `groupBy(category_id, trending_date, region)` aggregation - `video_count`, `total_views`, `total_likes`, `total_dislikes`, `total_comments`, `avg_views_per_video`, `avg_engagement_ratio`.
 - Category names are joined in **after** aggregation (joining before it would get silently dropped by the groupBy - it's neither a grouping key nor an aggregate).
 - Unknown category IDs are labeled explicitly (`Unknown (24)`) rather than dropped.
-- Written to S3 Gold (partitioned, overwrite) and loaded into Redshift via JDBC using a stage-table `TRUNCATE` + `INSERT` pattern - this is a **full refresh, not an incremental append** by default, which is what keeps every run consistent with zero risk of double-counting or partial state.
-- **Incremental mode (opt-in, off by default):** setting the Terraform variable `gold_incremental_mode = true` switches this job to watermark-based processing instead - it reads only Silver rows with `trending_date` newer than a watermark stored at `s3://<bucket>/control/gold_watermark.json`, **appends** (rather than overwrites) the new Gold partitions in S3, and `MERGE`s into Redshift instead of `TRUNCATE`+`INSERT`, advancing the watermark only after a successful write. Leaving the variable at its default (`false`) preserves the original full-refresh behavior byte-for-byte.
+- Written to S3 Gold (partitioned, overwrite) and loaded into Redshift via JDBC through a stage table. The swap into the live table is a `DELETE` + `INSERT` in one transaction, so a failure leaves the previous data in place. This is a **full refresh** by default, which keeps re-runs from double-counting.
+- **Incremental mode (opt-in, off by default):** setting the Terraform variable `gold_incremental_mode = true` switches this job to watermark-based processing instead - it reads only Silver rows newer than **that region's** watermark in `s3://<bucket>/control/gold_watermark.json`, replaces just those region/date folders in S3 Gold, and `MERGE`s into Redshift. The watermark advances only after a successful write, so a retry repeats the same work without adding rows. **Limit:** a corrected file for dates already loaded is not picked up in this mode; run a full refresh for that.
 - **Apache Iceberg copy (additive):** the same job also writes Gold as a real Apache Iceberg table (`youtube_lakehouse.category_daily_summary_iceberg`, `s3://<bucket>/gold-iceberg/category_daily_summary/`) via native Glue 5.1 Iceberg support (`--datalake-formats=iceberg`). In incremental mode this path also uses a genuine Iceberg `MERGE INTO`; in full-refresh mode it uses `overwritePartitions()`. This is a second, independent write - it runs after the flat-Parquet Gold write and before the Redshift load, and a failure here fails the job **before** the Redshift write, so the live Redshift/dbt/QuickSight path can never see a partial state because of it. It does not replace or feed the Redshift path in any way; it exists so Athena can run real ACID/snapshot/time-travel queries against Gold, addressing the "no modern table format" gap directly.
 
 ### Serving
@@ -396,6 +398,19 @@ resource "aws_vpc_endpoint" "glue" {
 
 <p align="justify">With <code>private_dns_enabled = true</code>, the same <code>glue.&lt;region&gt;.amazonaws.com</code> hostname the job already calls now resolves privately inside the VPC - no code or job-argument change needed anywhere. <strong>Takeaway:</strong> attaching a Glue job to a VPC connection (for Redshift, in this case) silently changes the network path for <em>every</em> AWS API call that job's own code makes, not just the JDBC traffic the connection was added for. Any new AWS SDK call added later - Iceberg's Glue Catalog client here - needs its own private network path (interface endpoint or NAT) even if unrelated services were already working fine.</p>
 
+### 13. Design review: five gaps that no failed run had shown me
+<p align="justify">A review of the code in December 2026, after the pipeline was already working, found five gaps. The new tests in <code>tests/test_glue_jobs_spark.py</code> fail on the old code and pass on the new code. <strong>Status:</strong> tested locally on Spark, including the full US and India files; the AWS redeploy is pending, and the screenshots below are from the earlier version.</p>
+
+| Gap | Fix |
+|---|---|
+| Silver was written before the quality gate decided, so a blocked file's rows could reach Gold on the next good run | Silver is written only when the gate passes |
+| One incremental watermark for all regions: after US, an India file with the same dates was skipped | One watermark per region |
+| An incremental retry appended the same Gold rows to S3 again | Only the affected region/date folders are overwritten |
+| Among duplicates with different numbers (631 rows in the India file) an arbitrary one was kept | The highest counts win, so every run gives the same totals |
+| The daily backstop pointed at the bucket root instead of the Bronze folder | It reads `bronze/youtube/*.csv` and judges each file separately |
+
+<p align="justify">The Redshift swap also changed from <code>TRUNCATE</code> to <code>DELETE</code> + <code>INSERT</code> in one transaction, because Redshift commits a <code>TRUNCATE</code> immediately and a failure right after it would have left the live table empty.</p>
+
 ## ✅ Key Takeaways
 
 - Demonstrates the Medallion Architecture (Bronze → Silver → Gold) on **real managed AWS services**, not local emulation.
@@ -415,7 +430,7 @@ resource "aws_vpc_endpoint" "glue" {
 
 <p align="justify"><strong>Region resolved from filename, not content.</strong> Simple and explicit, at the cost of requiring the uploader to keep Kaggle's original naming convention. The alternative (sniffing region from file content) would be more forgiving but far more fragile and harder to reason about.</p>
 
-**Full-refresh Gold by default, incremental built as opt-in.** Every Silver→Gold run reprocesses the entire historical Silver dataset by default - at this data volume the cost is trivial, and it eliminates a whole category of incremental-pipeline bugs (partial state, double-counting, drift between runs). That's no longer the only mode, though: setting `gold_incremental_mode = true` in Terraform switches the job to a watermark-based path - a `control/gold_watermark.json` file in S3 tracks the last processed `trending_date`, the Silver read is filtered to rows newer than that watermark, and the Redshift load switches from a `TRUNCATE + INSERT` to a `MERGE` keyed on `(category_id, trending_date, region)`. Full-refresh stays the default because it's simpler and safer at this scale - but the incremental path is real and tested, gated behind one Terraform variable, not just a stated intention.
+**Full-refresh Gold by default, incremental built as opt-in.** Every Silver→Gold run reprocesses the entire historical Silver dataset by default - at this data volume the cost is trivial, and it eliminates a whole category of incremental-pipeline bugs (partial state, double-counting, drift between runs). That's no longer the only mode, though: setting `gold_incremental_mode = true` in Terraform switches the job to a watermark-based path - a `control/gold_watermark.json` file in S3 tracks the last processed `trending_date` of each region, the Silver read is filtered to rows newer than that, and the Redshift load switches from a full swap to a `MERGE` keyed on `(category_id, trending_date, region)`. Full-refresh stays the default because it's simpler and safer at this scale - but the incremental path is real and tested, gated behind one Terraform variable, not just a stated intention.
 
 <p align="justify"><strong>Table format: Silver stays plain Parquet; Gold gets an additive Apache Iceberg copy alongside its existing Redshift path.</strong> Silver is Hive-partitioned Parquet under Glue Catalog - simple, and nothing downstream needs Iceberg's transactional features for detail-level data. Gold's live serving path (dbt → Redshift → QuickSight) already had genuine ACID/<code>MERGE</code> semantics before this addition - the JDBC load performs a real <code>MERGE INTO</code> (incremental mode) or <code>TRUNCATE</code>+<code>INSERT</code> (full refresh) directly against Redshift, so adding Iceberg doesn't change or improve that path. What it adds is a second, independent, genuinely Iceberg-format copy of Gold at <code>gold-iceberg/</code>, registered in the same Glue Catalog, so Athena can run real ACID commits, snapshot isolation, and <code>time-travel</code>/<code>DESCRIBE HISTORY</code> queries directly - the concrete "no modern table format" gap in a plain-Parquet lakehouse, demonstrated rather than just described. It's additive by design: if this write fails, it fails before the Redshift load runs, so the live Redshift/dbt/QuickSight path can't be affected by it either way.</p>
 
@@ -637,7 +652,7 @@ pytest tests/ -v
 
 ```
 
-<p align="justify">83 tests covering transformation logic, the DQ report formula (including the duplicate-vs-invalid distinction from Production Problem #7), region resolution, deduplication, schema drift detection, API retry behavior, category-response parsing, and Lambda trigger behavior - all without an AWS account.</p>
+<p align="justify">92 tests covering transformation logic, the DQ report formula (including the duplicate-vs-invalid distinction from Production Problem #7), region resolution, deduplication, schema drift detection, API retry behavior, category-response parsing, and Lambda trigger behavior - all without an AWS account. Six of them run the two real Glue scripts on local Spark, with S3 replaced by a folder and Redshift by DuckDB (the Iceberg write is skipped there); install <code>requirements-spark.txt</code> to include them.</p>
 
 ## 🧹 Teardown & Cost Control
 

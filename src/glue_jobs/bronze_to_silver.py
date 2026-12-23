@@ -23,9 +23,11 @@ from pyspark.storagelevel import StorageLevel
 from api_client import fetch_category_metadata
 from category_enrichment import parse_category_api_response
 from transform_logic import (
+    DEDUPE_ORDER,
     data_quality_report,
     detect_schema_drift,
     extract_region_from_filename,
+    file_quality,
     validate_and_clean_row,
 )
 
@@ -127,7 +129,9 @@ def _clean_value(row_dict: dict, source_file: str):
 
 bronze_target = args["BRONZE_PATH"].rstrip("/")
 bronze_file = args["BRONZE_FILE"].strip()
-input_path = f"{bronze_target}/{bronze_file}" if bronze_file else bronze_target
+# BRONZE_PATH is the bucket root and BRONZE_FILE the full object key. With no key
+# (the daily backstop) read only the Bronze files, not the whole bucket.
+input_path = f"{bronze_target}/{bronze_file}" if bronze_file else f"{bronze_target}/bronze/youtube/*.csv"
 
 print(f"Reading Bronze: {input_path}")
 bronze_df = (
@@ -156,6 +160,16 @@ clean_count = validated.filter(lambda x: x[0] == "clean").count()
 rejected = validated.filter(lambda x: x[0] == "reject").map(lambda x: x[1])
 rejected_count = rejected.count()
 
+threshold = float(args["MIN_DQ_PASS_RATE"])
+rows_by_status = validated.map(lambda x: (json.loads(x[1])["source_file"], x[0])).countByValue()
+rows_by_file: dict[str, int] = {}
+rejected_by_file: dict[str, int] = {}
+for (source_file, status), count in rows_by_status.items():
+    rows_by_file[source_file] = rows_by_file.get(source_file, 0) + count
+    if status == "reject":
+        rejected_by_file[source_file] = count
+files = file_quality(rows_by_file, rejected_by_file, threshold)
+
 # If nothing survives validation, still emit a complete DQ report and
 # quarantine output. Do not ask Spark to infer a schema from an empty RDD.
 if clean_count == 0:
@@ -167,8 +181,10 @@ if clean_count == 0:
         reject_df.write.mode("append").partitionBy("quarantine_reason").parquet(args["QUARANTINE_PATH"])
     report = data_quality_report(
         total_rows=total_rows, clean_rows=0, rejected_rows=[],
-        duplicate_rows=0, threshold=float(args["MIN_DQ_PASS_RATE"]),
+        duplicate_rows=0, threshold=threshold,
     )
+    report["files"] = files
+    report["silver_written"] = False
     report["reasons"] = reason_counts
     report["rejected_validation_rows"] = int(rejected_count)
     report["quarantined_total_rows"] = int(rejected_count)
@@ -193,14 +209,19 @@ else:
     category_rows = list(lookup.items()) or [(-1, "Unknown (-1)")]
     category_ref_df = spark.createDataFrame(category_rows, "category_id INT, category_name STRING")
     from pyspark.sql.window import Window
-    window = Window.partitionBy("video_id", "trending_date", "region").orderBy(F.col("source_file"))
+    # A total order: highest counts first, then file name, then a hash of the
+    # whole row, so every run keeps the same row.
+    window = Window.partitionBy("video_id", "trending_date", "region").orderBy(
+        *[F.col(column).desc_nulls_last() for column in DEDUPE_ORDER],
+        F.col("source_file"),
+        F.sha2(F.to_json(F.struct(*[F.col(column) for column in sorted(clean_df.columns)])), 256),
+    )
     ranked = clean_df.withColumn("_rn", F.row_number().over(window))
     duplicate_df = ranked.filter(F.col("_rn") > 1).drop("_rn")
     silver_df = ranked.filter(F.col("_rn") == 1).drop("_rn")
     silver_df = silver_df.join(F.broadcast(category_ref_df), on="category_id", how="left") \
         .withColumn("category_name", F.coalesce(F.col("category_name"), F.concat(F.lit("Unknown ("), F.col("category_id").cast("string"), F.lit(")"))))
     duplicate_count = duplicate_df.count()
-    silver_df.write.mode("overwrite").partitionBy("region", "trending_date").parquet(args["SILVER_PATH"])
     reject_df = spark.read.json(rejected) if rejected_count else None
     if reject_df is not None:
         reject_df.write.mode("append").partitionBy("quarantine_reason").parquet(args["QUARANTINE_PATH"])
@@ -209,7 +230,6 @@ else:
             .write.mode("append").partitionBy("quarantine_reason").parquet(args["QUARANTINE_PATH"])
     quarantine_count = int(rejected_count) + int(duplicate_count)
     clean_after_dedupe = int(silver_df.count())
-    threshold = float(args["MIN_DQ_PASS_RATE"])
     reason_counts = dict(validated.filter(lambda x: x[0] == "reject").map(
         lambda x: json.loads(x[1].decode() if isinstance(x[1], bytes) else x[1]).get("quarantine_reason")
     ).countByValue())
@@ -217,6 +237,15 @@ else:
         total_rows=total_rows, clean_rows=clean_after_dedupe, rejected_rows=[],
         duplicate_rows=duplicate_count, threshold=threshold,
     )
+    report["files"] = files
+    report["pass"] = bool(report["pass"] and all(item["pass"] for item in files))
+    # Silver is written only when the gate will pass. Writing it earlier let the
+    # rows of a blocked file reach Gold on the next successful run.
+    if report["pass"]:
+        silver_df.write.mode("overwrite").partitionBy("region", "trending_date").parquet(args["SILVER_PATH"])
+    else:
+        print("DATA QUALITY GATE: file blocked, Silver left unchanged")
+    report["silver_written"] = report["pass"]
     reason_counts["DUPLICATE_ROW"] = int(duplicate_count) if duplicate_count else 0
     report["reasons"] = reason_counts
     report["rejected_validation_rows"] = int(rejected_count)
