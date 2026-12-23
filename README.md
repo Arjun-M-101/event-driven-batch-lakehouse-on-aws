@@ -339,7 +339,7 @@ terraform apply -var="redshift_admin_password=$TF_VAR_redshift_admin_password"
 <p align="justify"><strong>Symptom:</strong> <code>ValidationException: ... Map keys must satisfy constraint: ... pattern: [0-9a-zA-Z-]*</code> <strong>Cause:</strong> My <code>physical_table_map</code> key used an underscore, which QuickSight's key regex doesn't allow (only alphanumerics and hyphens). <strong>Fix:</strong> Renamed the key to use a hyphen instead of an underscore.</p>
 
 ### 7. The big one: pipeline failed loading `INvideos.csv` - data quality gate
-<p align="justify"><strong>Symptom:</strong> Step Functions execution ended in <code>PipelineFailed</code>, cause: <em>"YouTube Lakehouse batch pipeline failed or was blocked by the data quality gate."</em> US and IN had already loaded successfully; IN was the first file to actually trip the gate. <strong>Diagnosis:</strong> Pulled the DQ report the job had already written to S3 (<code>dq-reports/bronze-to-silver/&lt;run-id&gt;.json</code>) instead of guessing from the error message alone:</p>
+<p align="justify"><strong>Symptom:</strong> Step Functions execution ended in <code>PipelineFailed</code>, cause: <em>"YouTube Lakehouse batch pipeline failed or was blocked by the data quality gate."</em> US and GB had already loaded successfully; IN was the first file to actually trip the gate. <strong>Diagnosis:</strong> Pulled the DQ report the job had already written to S3 (<code>dq-reports/bronze-to-silver/&lt;run-id&gt;.json</code>) instead of guessing from the error message alone:</p>
 
 ```json
 {
@@ -505,7 +505,7 @@ git diff --cached | grep -iE "AKIA[0-9A-Z]{16}|aws_secret_access_key|secret_stri
 ### Where secrets actually live instead
 - **Redshift admin password** - never written to disk. Supplied only via `TF_VAR_redshift_admin_password` in the shell environment for the duration of `terraform apply`.
 - **YouTube API key** - stored in AWS Secrets Manager (`youtube-lakehouse-youtube-data-api-key`), read at runtime by the Glue job via `boto3`. Never appears in code, Terraform, or CI.
-- **AWS credentials for CI** - GitHub Actions only runs `pytest` + `terraform fmt`/`validate` + `dbt parse`, none of which require live AWS credentials, so no AWS secret is stored in GitHub at all.
+- **AWS credentials for CI** - The test jobs (`pytest`, `terraform fmt`/`validate`, `dbt parse`) need no AWS credentials. A separate plan-only job on `main` runs `terraform plan` and reads its AWS keys, alert email, QuickSight user ARN and Redshift password from encrypted GitHub Actions secrets. It never applies changes.
 
 ### If a secret ever does slip into a commit
 <p align="justify">Don't just delete it in a new commit - the old commit still has it in history. Rotate the credential immediately (new API key / new Redshift password), then use <code>git filter-repo</code> or BFG Repo-Cleaner to purge it from history before the next push, and force-push only after confirming no one else has pulled the bad history.</p>
