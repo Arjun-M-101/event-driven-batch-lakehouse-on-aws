@@ -40,7 +40,7 @@ One row per `(region, video_id, version)`. `video_key` is the surrogate key and 
 
 The S3-trigger Lambda only starts one Step Functions execution. Step Functions owns the order of the steps, retries, the quality gate, dbt and alerts.
 
-The Bronze->Silver job runs outside the VPC because it calls the YouTube Data API. The Silver->Gold job and the dbt build run inside it, next to Redshift. The VPC has no route to the internet, so dbt runs from a bundle that already holds Python, dbt and its packages.
+One Glue job runs both parts, Bronze to Silver and Silver to Gold, so Spark starts once. It runs outside the VPC: it uses only S3 and the Glue Data Catalog, and may call the YouTube Data API. It leaves one Parquet file for Redshift, which fetches it with COPY. The dbt build runs inside the VPC, next to Redshift. The VPC has no route to the internet, so dbt runs from a bundle that already holds Python, dbt and its packages.
 
 ## Failure behavior
 
@@ -48,7 +48,8 @@ The Bronze->Silver job runs outside the VPC because it calls the YouTube Data AP
 - Duplicate row -> quarantine with `DUPLICATE_ROW`.
 - File below the quality threshold -> nothing is written to Silver, SNS e-mail, run marked failed.
 - Glue error -> one retry by Step Functions, then SNS e-mail.
-- Gold or history write fails -> the job stops before Redshift, which keeps its previous rows.
+- Gold or history write fails -> the run stops before Redshift, which keeps its previous rows.
+- `COPY` or the swap fails -> the whole transaction is rolled back, SNS e-mail.
 - dbt test fails -> the mart is not rebuilt, SNS e-mail.
 - YouTube API failure -> the category reference in S3 is used and the run continues.
 - Run longer than two hours, or trigger Lambda error -> CloudWatch alarm.
