@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check a live deployment from upload to dbt mart. Takes about 15 minutes.
+"""Check a live deployment from upload to dbt mart. Takes about 12 minutes.
 
   python scripts/e2e_check.py --bucket <lakehouse bucket>
 
@@ -63,7 +63,7 @@ class Live:
         self.bucket, self.region = bucket, region
         self.s3, self.sfn = session.client("s3"), session.client("stepfunctions")
         self.athena, self.redshift = session.client("athena"), session.client("redshift-data")
-        self.secrets = session.client("secretsmanager")
+        self.secrets, self.codebuild = session.client("secretsmanager"), session.client("codebuild")
         machines = self.sfn.get_paginator("list_state_machines").paginate().search("stateMachines[]")
         self.machine = next(m["stateMachineArn"] for m in machines if m["name"] == f"{PROJECT}-batch-pipeline")
 
@@ -119,6 +119,12 @@ class Live:
         return [[next(iter(cell.values())) for cell in row]
                 for row in self.redshift.get_statement_result(Id=query)["Records"]]
 
+    def build_docs(self) -> None:
+        """dbt docs once per deployment, so no normal run has to wait for them."""
+        self.codebuild.start_build(projectName=f"{PROJECT}-dbt", environmentVariablesOverride=[
+            {"name": "BUILD_DOCS", "value": "true", "type": "PLAINTEXT"}])
+        print("Started a separate dbt build that also publishes the documentation page.")
+
     def check_files(self) -> list[str]:
         keys = [item["Key"] for page in self.s3.get_paginator("list_objects_v2").paginate(
             Bucket=self.bucket, Prefix="bronze/youtube/") for item in page.get("Contents", [])]
@@ -136,9 +142,13 @@ class Live:
         print("Removed the check files and their Silver rows.")
 
 
+def run_seconds(run: dict) -> int:
+    return round((run["stopDate"] - run["startDate"]).total_seconds())
+
+
 def run_checks(live: Live) -> None:
     good = live.run_file("JPvideos_live_check.csv", make_csv("JP"))
-    check("Good file: pipeline succeeded", good["status"] == "SUCCEEDED", good["status"])
+    check("Good file: pipeline succeeded", good["status"] == "SUCCEEDED", f"{good['status']} in {run_seconds(good)} s")
     rows = live.lake("SELECT COUNT(*) FROM silver_videos WHERE region = 'JP'")
     check("Silver (Iceberg) has the 20 rows", rows == [["20"]], str(rows))
     versions = live.lake("SELECT version, title, CAST(effective_from AS varchar), CAST(effective_to AS varchar), is_current "
@@ -160,7 +170,7 @@ def run_checks(live: Live) -> None:
     check("Bad file: nothing reached Silver", report["silver_written"] is False and rows == [["0"]], str(rows))
 
     second = live.run_file("KRvideos_live_check.csv", make_csv("KR"))
-    check("Second country: pipeline succeeded", second["status"] == "SUCCEEDED", second["status"])
+    check("Second country: pipeline succeeded", second["status"] == "SUCCEEDED", f"{second['status']} in {run_seconds(second)} s")
     gold = live.warehouse("SELECT region, SUM(video_count) FROM gold.category_daily_summary "
                           "WHERE region IN ('JP', 'KR', 'MX') GROUP BY region ORDER BY region")
     check("Second country: both are in Redshift, the bad one is not",
@@ -180,12 +190,13 @@ def main() -> int:
         check("The check ran to the end", False, repr(error)[:300])
     finally:
         live.clean_up()
+        live.build_docs()
     passed = sum(ok for ok, _, _ in RESULTS)
     print(f"\n{passed} of {len(RESULTS)} checks passed")
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary, "a", encoding="utf-8") as handle:
-            handle.write("## Live check\n\n| Result | Check |\n|---|---|\n")
-            handle.writelines(f"| {'PASS' if ok else 'FAIL'} | {name} |\n" for ok, name, _ in RESULTS)
+            handle.write("## Live check\n\n| Result | Check | Detail |\n|---|---|---|\n")
+            handle.writelines(f"| {'PASS' if ok else 'FAIL'} | {name} | {detail[:80]} |\n" for ok, name, detail in RESULTS)
     return 0 if passed == len(RESULTS) else 1
 
 
