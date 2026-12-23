@@ -12,9 +12,9 @@
 
 > **Version status.** This is version 5 (December 2026). It was deployed to AWS with GitHub Actions on 23 December 2026, passed all 10 live checks, loaded the full US and India files with the same numbers as the local test, and was then destroyed. Version 5.1 followed on 24 December 2026: the same results in about a quarter of the time ([Performance](#-performance)), 11 live checks passed. The evidence is in [Screenshots](#-screenshots).
 
-![Architecture, December 2026](screenshots/AWS_Architecture_Diagram-Default.png)
+![Architecture, December 2026](screenshots/AWS_Architecture_Diagram-Dark.png)
 
-Dark version: [screenshots/AWS_Architecture_Diagram-Dark.png](screenshots/AWS_Architecture_Diagram-Dark.png). The flow below uses the same step numbers and follows my draw.io flowchart. Diagrams made with the help of an AI LLM (Claude) from the Terraform code, with AWS Architecture Icons.
+Light version: [screenshots/AWS_Architecture_Diagram-Default.png](screenshots/AWS_Architecture_Diagram-Default.png). The flow below uses the same step numbers and follows my draw.io flowchart. Diagrams made with the help of an AI LLM (Claude) from the Terraform code, with AWS Architecture Icons.
 
 ![Flow, steps 1 to 9](screenshots/AWS_Event-Driven_Batch_Pipeline_Flowchart.png)
 
