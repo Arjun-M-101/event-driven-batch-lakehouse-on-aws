@@ -27,7 +27,7 @@ The deploy role is broad because the project uses many services. What protects i
 |---|---|---|
 | `AWS_ACCOUNT_ID` | yes | 12 digits. A secret only so that logs hide it |
 | `ALERT_EMAIL` | yes | Gets the failure e-mails |
-| `QUICKSIGHT_USER_ARN` | for the dashboard | `aws quicksight list-users --aws-account-id <id> --namespace default --region <QuickSight home region>` |
+| `QUICKSIGHT_USER_ARN` | for the dashboard | Changes when you subscribe to QuickSight again. `aws quicksight list-users --aws-account-id <id> --namespace default --region <QuickSight home region>` |
 | `YOUTUBE_API_KEY` | no | Without it the bundled category list is used |
 
 Delete the old secrets `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `REDSHIFT_ADMIN_PASSWORD`, and deactivate that access key in IAM.
@@ -75,7 +75,7 @@ Expected numbers with the Kaggle files:
 - **CodeBuild** → `youtube-lakehouse-dbt` → the build log ends with `PASS=32`.
 - **dbt docs:** `aws s3 cp s3://<bucket>/dbt-docs/index.html dbt-docs.html`, then open the file.
 - **CloudWatch** → Dashboards → `youtube-lakehouse-pipeline`.
-- **QuickSight:** see step 6 of the README.
+- **QuickSight:** `python3 scripts/create_dashboard.py --user <QuickSight user name>` makes or updates the dashboard.
 
 Time travel in Athena, with a `snapshot_id` from the `table-snapshots` query:
 
@@ -85,7 +85,7 @@ SELECT region, COUNT(*) FROM silver_videos FOR VERSION AS OF <snapshot_id> GROUP
 
 ## 6. Destroy
 
-**Actions → Destroy → Run workflow**, type `DESTROY`, approve. The job fails if a bucket, a Redshift workgroup or a VPC endpoint is left. The bootstrap stack stays for next time. To remove that too, delete the CloudFormation stack and then the state bucket.
+If you made the dashboard, delete it first: `python3 scripts/create_dashboard.py --delete`. Then **Actions → Destroy → Run workflow**, type `DESTROY`, approve. The job fails if a bucket, a Redshift workgroup or a VPC endpoint is left. The bootstrap stack stays for next time. To remove that too, delete the CloudFormation stack and then the state bucket.
 
 ## Cost limits
 
