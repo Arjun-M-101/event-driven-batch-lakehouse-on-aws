@@ -38,6 +38,9 @@ def spark_conf(args: dict) -> SparkConf:
     conf = SparkConf()
     if fits_one_machine(args):
         conf.setMaster("local[*]")
+        # Glue's own S3 committer (magicv2) finishes its uploads only when there is an
+        # executor. Without one it reports success and leaves no file behind.
+        conf.set("spark.hadoop.fs.s3a.committer.name", "file")
     return conf
 
 
