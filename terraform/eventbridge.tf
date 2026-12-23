@@ -11,7 +11,7 @@ resource "aws_scheduler_schedule" "daily_backstop" {
     role_arn = aws_iam_role.scheduler_role.arn
     input = jsonencode({
       source       = "eventbridge-daily-backstop"
-      triggeredKey = ""
+      triggeredKey = "all"
       bucket       = aws_s3_bucket.lakehouse.bucket
     })
   }

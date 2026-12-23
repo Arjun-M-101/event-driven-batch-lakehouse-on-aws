@@ -7,6 +7,9 @@ from typing import Any
 import boto3
 from botocore.exceptions import ClientError
 
+# Silver is Parquet, about 30 times smaller than the CSV it came from.
+SILVER_FACTOR = 30
+
 
 def bucket_and_key(uri: str) -> tuple[str, str]:
     bucket, key = uri.replace("s3://", "", 1).split("/", 1)
@@ -30,6 +33,22 @@ def read_json(uri: str) -> Any:
     except ValueError as error:
         print(f"WARNING: {key} is not valid JSON: {error}")
     return None
+
+
+def total_mb(uri: str) -> float:
+    """Size of one object, or of everything under a prefix."""
+    bucket, prefix = bucket_and_key(uri)
+    pages = boto3.client("s3").get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix)
+    return sum(item["Size"] for page in pages for item in page.get("Contents", [])) / 1024 / 1024
+
+
+def fits_one_machine(args: dict) -> bool:
+    """True when the new file and the Silver table are small enough for the driver alone."""
+    key = args["BRONZE_FILE"].strip() or "bronze/youtube/"
+    size = total_mb(f"{args['BRONZE_PATH'].rstrip('/')}/{key}") + SILVER_FACTOR * total_mb(args["SILVER_PATH"])
+    small = size <= float(args["ONE_MACHINE_LIMIT_MB"])
+    print(f"About {size:.0f} MB to process: running on {'the driver alone' if small else 'the whole cluster'}")
+    return small
 
 
 def categories_uri(args: dict) -> str:

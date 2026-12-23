@@ -61,11 +61,11 @@ resource "aws_glue_job" "etl" {
     "--extra-py-files"                   = join(",", [for file in local.glue_modules : "s3://${aws_s3_bucket.lakehouse.bucket}/${aws_s3_object.glue_code[file].key}"])
     "--RUN_ID"                           = "manual"
     "--BRONZE_PATH"                      = "s3://${aws_s3_bucket.lakehouse.bucket}/"
-    "--BRONZE_FILE"                      = ""
+    "--BRONZE_FILE"                      = "all"
     "--SILVER_PATH"                      = "s3://${aws_s3_bucket.lakehouse.bucket}/silver/videos/"
     "--QUARANTINE_PATH"                  = "s3://${aws_s3_bucket.lakehouse.bucket}/quarantine/youtube/"
     "--DQ_REPORT_PATH"                   = "s3://${aws_s3_bucket.lakehouse.bucket}/dq-reports/bronze-to-silver/"
-    "--DQ_REPORT_KEY"                    = ""
+    "--DQ_REPORT_KEY"                    = "dq-reports/bronze-to-silver/manual.json"
     "--CATEGORY_REF_PATH"                = "s3://${aws_s3_bucket.lakehouse.bucket}/reference/categories/"
     "--YOUTUBE_API_KEY_SECRET_NAME"      = aws_secretsmanager_secret.youtube_api_key.name
     "--MIN_DQ_PASS_RATE"                 = tostring(var.min_dq_pass_rate)
@@ -74,6 +74,7 @@ resource "aws_glue_job" "etl" {
     "--GOLD_EXPORT_PATH"                 = "s3://${aws_s3_bucket.lakehouse.bucket}/redshift-tmp/gold/"
     "--WATERMARK_PATH"                   = "s3://${aws_s3_bucket.lakehouse.bucket}/control/gold_watermark.json"
     "--INCREMENTAL_MODE"                 = tostring(var.gold_incremental_mode)
+    "--ONE_MACHINE_LIMIT_MB"             = "1000"
     "--enable-glue-datacatalog"          = "true"
     "--enable-metrics"                   = "true"
     "--enable-job-insights"              = "true"
