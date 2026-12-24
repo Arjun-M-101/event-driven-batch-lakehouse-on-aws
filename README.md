@@ -10,7 +10,7 @@
 
 ## 🏗️ Architecture
 
-> **Version status.** This is version 5 (December 2026). It was deployed to AWS with GitHub Actions on 23 December 2026, passed all 10 live checks, loaded the full US and India files with the same numbers as the local test, and was then destroyed. Version 5.1 followed on 24 December 2026: the same results in about a quarter of the time ([Performance](#-performance)), 11 live checks passed. The evidence is in [Screenshots](#-screenshots).
+> **Version status.** This is version 3.0 (December 2026). It was deployed to AWS with GitHub Actions on 23 December 2026, passed all 10 live checks, loaded the full US and India files with the same numbers as the local test, and was then destroyed. Version 3.1 followed on 24 December 2026: the same results in about a quarter of the time ([Performance](#-performance)), 11 live checks passed. The evidence is in [Screenshots](#-screenshots).
 
 ![Architecture, December 2026](screenshots/AWS_Architecture_Diagram-Dark.png)
 
@@ -95,7 +95,7 @@ event-driven-batch-lakehouse-on-aws/
 │   ├── ARCHITECTURE.md
 │   └── PRODUCTION_DEPLOYMENT.md
 │
-├── screenshots/                    # 2026-12/ = version 5 on AWS; the other files are the first version
+├── screenshots/                    # 2026-12/ = version 3.0 on AWS; the other files are the first version
 ├── .github/workflows/              # ci.yml, deploy.yml, destroy.yml
 ├── requirements.txt / requirements-spark.txt / requirements-dbt.txt
 └── LICENSE                         # All rights reserved (view and evaluate only)
@@ -339,7 +339,7 @@ resource "aws_vpc_endpoint" "glue" {
 
 ## ⚡ Performance
 
-The India file (60 MB, 37,352 rows) took 9 minutes 56 seconds in version 5.0 and takes **2 min 35 s** in version 5.1. Every row count and sum is the same.
+The India file (60 MB, 37,352 rows) took 9 minutes 56 seconds in version 3.0 and takes **2 min 35 s** in version 3.1. Every row count and sum is the same.
 
 ![One India run before and after](screenshots/2026-12/perf-before-after.png)
 
@@ -489,7 +489,7 @@ git diff --cached | grep -iE "AKIA[0-9A-Z]{16}|aws_secret_access_key|secret_stri
 
 ## 📸 Screenshots
 
-<p align="justify">Version 5 on AWS, 23 December 2026. Account numbers, e-mail addresses and ARNs are covered. The remaining files in <code>screenshots/</code> belong to the first version (August to October 2026).</p>
+<p align="justify">Version 3.0 on AWS, 23 December 2026. Account numbers, e-mail addresses and ARNs are covered. The remaining files in <code>screenshots/</code> belong to the first version (August to October 2026).</p>
 
 ### CI/CD
 
@@ -519,7 +519,7 @@ git diff --cached | grep -iE "AKIA[0-9A-Z]{16}|aws_secret_access_key|secret_stri
 
 ![India file: every step green, dbt included](screenshots/2026-12/06-pipeline-run-india.png)
 
-**The same run took 9 minutes 56 seconds (version 5.0; see [Performance](#-performance))**
+**The same run took 9 minutes 56 seconds (version 3.0; see [Performance](#-performance))**
 
 ![The same run took 9 minutes 56 seconds](screenshots/2026-12/07-pipeline-run-india-details.png)
 
@@ -597,19 +597,19 @@ git diff --cached | grep -iE "AKIA[0-9A-Z]{16}|aws_secret_access_key|secret_stri
 
 ![Redshift: not publicly accessible](screenshots/2026-12/23-redshift-private-network.png)
 
-**Version 5.1: the live check after the deployment, 11 of 11**
+**Version 3.1: the live check after the deployment, 11 of 11**
 
-![Live check of version 5.1](screenshots/2026-12/37-live-check-11-of-11.png)
+![Live check of version 3.1](screenshots/2026-12/37-live-check-11-of-11.png)
 
-**Version 5.1: one Glue job. The failed run is problem 16: the job stopped because the file for Redshift was missing**
+**Version 3.1: one Glue job. The failed run is problem 16: the job stopped because the file for Redshift was missing**
 
 ![Runs of the one Glue job](screenshots/2026-12/36-glue-one-job-runs.png)
 
-**Version 5.1: two interface endpoints. The fourth row is most likely the one Redshift Serverless makes for itself**
+**Version 3.1: two interface endpoints. The fourth row is most likely the one Redshift Serverless makes for itself**
 
 ![Two interface endpoints](screenshots/2026-12/38-vpc-endpoints-two.png)
 
-**VPC endpoints instead of a NAT gateway (version 5.0; version 5.1 needs only two)**
+**VPC endpoints instead of a NAT gateway (version 3.0; version 3.1 needs only two)**
 
 ![VPC endpoints instead of a NAT gateway](screenshots/2026-12/26-vpc-endpoints.png)
 
